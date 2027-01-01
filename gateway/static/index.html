@@ -52,6 +52,9 @@
       </div>
 
       <div class="topbar-right">
+        <button type="button" id="btn-json-config" class="btn btn-outline btn-sm mono" title="Basalt 스타일 통합 JSON 설정 에디터 (engine_config.json)">
+          ⚙ JSON
+        </button>
         <button type="button" id="btn-updater" class="btn btn-outline btn-sm mono updater-pill" data-state="idle" title="llama.cpp 버전 및 자동 업데이트 상태">
           <span id="updater-label">llama.cpp</span>
         </button>
@@ -75,6 +78,9 @@
         <button type="button" role="tab" id="tab-models" aria-selected="false" tabindex="-1" data-panel="panel-models">
           모델 &amp; LoRA
           <span class="tab-chip" id="chip-model-count">0</span>
+        </button>
+        <button type="button" role="tab" id="tab-settings" aria-selected="false" tabindex="-1" data-panel="panel-settings">
+          설정 (Config)
         </button>
         <button type="button" role="tab" id="tab-hf" aria-selected="false" tabindex="-1" data-panel="panel-hf">
           Hugging Face 허브
@@ -184,6 +190,7 @@
                 <div>
                   <h2>엔진 상태 &amp; 슬롯</h2>
                   <p class="muted-xs" id="engine-meta-sub">활성 모델 대기 중</p>
+                  <span class="badge badge-amber" id="eng-reload-required" hidden>저장된 설정 적용에 재로드 필요</span>
                 </div>
                 <span class="mono muted-xs" id="engine-uptime">0s</span>
               </div>
@@ -304,7 +311,377 @@
         </div>
       </section>
 
-      <!-- ==================== TAB 3: HUGGING FACE HUB ==================== -->
+      <!-- ==================== TAB 3: SETTINGS (BASALT-STYLE CONFIG) ==================== -->
+      <section role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden="until-found">
+        <div class="panel-inner">
+          <section class="card settings-bar-card">
+            <div class="section-toolbar">
+              <div>
+                <h2>엔진 &amp; 모델 설정 (ctx · kv · gpu_slot · sampling)</h2>
+                <p class="muted-xs mono" id="settings-target-sub">모델별 또는 전역 엔진 기본값을 즉시 변경하고 재로드할 수 있습니다.</p>
+              </div>
+              <div class="toolbar-actions">
+                <label for="settings-target-select" class="sr-only">설정 대상 선택</label>
+                <select id="settings-target-select" class="select-std mono"></select>
+                <button type="button" id="btn-open-json-from-tab" class="btn btn-outline btn-sm mono">{ } JSON 에디터</button>
+              </div>
+            </div>
+
+            <div class="preset-bar-inline" id="settings-preset-bar" role="group" aria-label="원클릭 최적화 프리셋">
+              <span class="muted-xs">최적화 프리셋:</span>
+              <button type="button" class="chip-btn st-preset" data-preset="balanced">Hermes 기본값</button>
+              <button type="button" class="chip-btn st-preset" data-preset="speed">최고 속도 (1슬롯 + N-gram Spec)</button>
+              <button type="button" class="chip-btn st-preset" data-preset="context">최대 컨텍스트 (Q4 KV)</button>
+              <button type="button" class="chip-btn st-preset" data-preset="throughput">멀티 슬롯 처리량</button>
+            </div>
+          </section>
+
+          <form id="settings-form" class="settings-grid">
+            <!-- Card 1: Context & KV Cache -->
+            <section class="card">
+              <div class="card-header">
+                <div>
+                  <h3>컨텍스트 &amp; KV 캐시 (<code>ctx</code> · <code>kv</code>)</h3>
+                  <p class="muted-xs" id="st-native-ctx-hint">컨텍스트 윈도우와 KV 양자화·프리픽스 캐시</p>
+                </div>
+              </div>
+
+              <div class="quick-chip-group">
+                <span class="muted-xs">CTX 빠른 선택:</span>
+                <div class="chip-row" data-chip-field="ctx_size">
+                  <button type="button" class="chip-btn st-quick" data-field="ctx_size" data-val="8192">8K</button>
+                  <button type="button" class="chip-btn st-quick" data-field="ctx_size" data-val="16384">16K</button>
+                  <button type="button" class="chip-btn st-quick" data-field="ctx_size" data-val="32768">32K</button>
+                  <button type="button" class="chip-btn st-quick" data-field="ctx_size" data-val="65536">64K</button>
+                  <button type="button" class="chip-btn st-quick" data-field="ctx_size" data-val="98304">96K</button>
+                  <button type="button" class="chip-btn st-quick" data-field="ctx_size" data-val="131072">128K</button>
+                  <button type="button" class="chip-btn st-quick" data-field="ctx_size" data-val="196608">192K</button>
+                  <button type="button" class="chip-btn st-quick" data-field="ctx_size" data-val="262144">256K</button>
+                </div>
+              </div>
+
+              <div class="quick-chip-group">
+                <span class="muted-xs">KV 빠른 선택 (K/V 동시):</span>
+                <div class="chip-row" data-chip-field="kv_pair">
+                  <button type="button" class="chip-btn st-kv-quick" data-val="q8_0">q8_0</button>
+                  <button type="button" class="chip-btn st-kv-quick" data-val="f8_e4m3">f8_e4m3 (FP8)</button>
+                  <button type="button" class="chip-btn st-kv-quick" data-val="q5_1">q5_1</button>
+                  <button type="button" class="chip-btn st-kv-quick" data-val="iq4_nl">iq4_nl (4-bit 추천)</button>
+                  <button type="button" class="chip-btn st-kv-quick" data-val="q4_0">q4_0</button>
+                  <button type="button" class="chip-btn st-kv-quick" data-val="bf16">bf16</button>
+                  <button type="button" class="chip-btn st-kv-quick" data-val="f16">f16</button>
+                </div>
+              </div>
+
+              <div class="cfg-grid">
+                <label>
+                  <span>컨텍스트 크기 (<code>-c</code> / <code>ctx_size</code>)</span>
+                  <input type="number" name="ctx_size" min="512" max="2097152" step="1" class="mono">
+                </label>
+                <label>
+                  <span>Flash Attention (<code>-fa</code>)</span>
+                  <select name="flash_attn">
+                    <option value="on">on (권장)</option>
+                    <option value="auto">auto</option>
+                    <option value="off">off</option>
+                  </select>
+                </label>
+                <label>
+                  <span>KV Cache K (<code>-ctk</code>)</span>
+                  <select name="cache_type_k" class="mono">
+                    <option value="q8_0">q8_0 (권장)</option>
+                    <option value="f8_e4m3">f8_e4m3 (FP8)</option>
+                    <option value="q5_1">q5_1 (5-bit)</option>
+                    <option value="q5_0">q5_0 (5-bit)</option>
+                    <option value="iq4_nl">iq4_nl (비선형 4-bit 추천)</option>
+                    <option value="q4_1">q4_1</option>
+                    <option value="q4_0">q4_0 (최대 컨텍스트)</option>
+                    <option value="bf16">bf16</option>
+                    <option value="f16">f16</option>
+                    <option value="f32">f32</option>
+                  </select>
+                </label>
+                <label>
+                  <span>KV Cache V (<code>-ctv</code>)</span>
+                  <select name="cache_type_v" class="mono">
+                    <option value="q8_0">q8_0 (권장)</option>
+                    <option value="f8_e4m3">f8_e4m3 (FP8)</option>
+                    <option value="q5_1">q5_1 (5-bit)</option>
+                    <option value="q5_0">q5_0 (5-bit)</option>
+                    <option value="iq4_nl">iq4_nl (비선형 4-bit 추천)</option>
+                    <option value="q4_1">q4_1</option>
+                    <option value="q4_0">q4_0 (최대 컨텍스트)</option>
+                    <option value="bf16">bf16</option>
+                    <option value="f16">f16</option>
+                    <option value="f32">f32</option>
+                  </select>
+                </label>
+                <label>
+                  <span>RAM 프롬프트 캐시 MiB (<code>-cram</code>, -1=무제한)</span>
+                  <input type="number" name="cache_ram_mb" min="-1" max="65536" step="1" class="mono">
+                </label>
+                <label>
+                  <span>슬롯 프롬프트 유사도 (<code>-sps</code>)</span>
+                  <input type="number" name="slot_prompt_similarity" min="0" max="1" step="any" class="mono">
+                </label>
+              </div>
+
+              <div class="cfg-checks">
+                <label class="toggle-inline"><input type="checkbox" name="kv_unified"><span>Unified KV (<code>-kvu</code>)</span></label>
+                <label class="toggle-inline"><input type="checkbox" name="cache_prompt"><span>Prompt Caching</span></label>
+                <label class="toggle-inline"><input type="checkbox" name="cont_batching"><span>Continuous Batching (<code>-cb</code>)</span></label>
+              </div>
+            </section>
+
+            <!-- Card 2: GPU & Slots -->
+            <section class="card">
+              <div class="card-header">
+                <div>
+                  <h3>GPU &amp; 슬롯 할당 (<code>gpu</code> · <code>gpu_slot</code> · <code>ngl</code>)</h3>
+                  <p class="muted-xs" id="st-devices-hint">GPU 장치, 병렬 슬롯, VRAM 여유 마진 및 배치 크기</p>
+                </div>
+              </div>
+
+              <div class="quick-chip-group">
+                <span class="muted-xs">GPU 슬롯 수 (<code>-np</code>):</span>
+                <div class="chip-row" data-chip-field="parallel_slots">
+                  <button type="button" class="chip-btn st-quick" data-field="parallel_slots" data-val="1">1 slot</button>
+                  <button type="button" class="chip-btn st-quick" data-field="parallel_slots" data-val="2">2 slots</button>
+                  <button type="button" class="chip-btn st-quick" data-field="parallel_slots" data-val="4">4 slots</button>
+                  <button type="button" class="chip-btn st-quick" data-field="parallel_slots" data-val="8">8 slots</button>
+                </div>
+              </div>
+
+              <div class="quick-chip-group">
+                <span class="muted-xs">GPU 레이어 (<code>-ngl</code>):</span>
+                <div class="chip-row" data-chip-field="ngl">
+                  <button type="button" class="chip-btn st-quick" data-field="ngl" data-val="auto">auto</button>
+                  <button type="button" class="chip-btn st-quick" data-field="ngl" data-val="999">999 (전체 GPU)</button>
+                  <button type="button" class="chip-btn st-quick" data-field="ngl" data-val="0">0 (CPU)</button>
+                </div>
+              </div>
+
+              <div class="cfg-grid">
+                <label>
+                  <span>GPU 장치 (<code>--device</code> / <code>gpu</code>)</span>
+                  <input type="text" name="gpu" list="gpu-device-list" class="mono" placeholder="auto, 0, CUDA0, 0,1, none">
+                  <datalist id="gpu-device-list">
+                    <option value="auto">자동 선택</option>
+                    <option value="CUDA0">CUDA0 (GPU 0)</option>
+                    <option value="none">CPU 전용 (offload 끔)</option>
+                  </datalist>
+                </label>
+                <label>
+                  <span>병렬 GPU 슬롯 수 (<code>-np</code> / <code>gpu_slot</code>)</span>
+                  <input type="number" name="parallel_slots" min="1" max="32" step="1" class="mono">
+                </label>
+                <label>
+                  <span>GPU 레이어 수 (<code>-ngl</code>)</span>
+                  <input type="text" name="ngl" class="mono" placeholder="auto 또는 999">
+                </label>
+                <label>
+                  <span>슬롯당 CTX 상한 (<code>--kv-unified-per-slot</code>, 0=제한없음)</span>
+                  <input type="number" name="kv_unified_per_slot" min="0" max="2097152" step="1" class="mono">
+                </label>
+                <label>
+                  <span>Auto VRAM Fit (<code>-fit</code>)</span>
+                  <select name="fit">
+                    <option value="on">on (OOM 방지 권장)</option>
+                    <option value="off">off (수동 지정)</option>
+                  </select>
+                </label>
+                <label>
+                  <span>VRAM 여유 마진 MiB (<code>-fitt</code>)</span>
+                  <input type="number" name="fit_target_mb" min="0" max="16384" step="1" class="mono">
+                </label>
+                <label>
+                  <span>Batch / UBatch (<code>-b</code> / <code>-ub</code>)</span>
+                  <div class="pair-input">
+                    <input type="number" name="batch_size" min="64" max="16384" step="1" class="mono" title="batch_size">
+                    <input type="number" name="ubatch_size" min="64" max="16384" step="1" class="mono" title="ubatch_size">
+                  </div>
+                </label>
+                <label>
+                  <span>CPU 스레드 / 배치 스레드 (<code>-t</code> / <code>-tb</code>)</span>
+                  <div class="pair-input">
+                    <input type="number" name="threads" min="1" max="128" step="1" class="mono" title="threads">
+                    <input type="number" name="threads_batch" min="0" max="128" step="1" class="mono" title="threads_batch (0=동일)">
+                  </div>
+                </label>
+                <label>
+                  <span>Main GPU / Tensor Split (<code>-mg</code> / <code>-ts</code>)</span>
+                  <div class="pair-input">
+                    <input type="number" name="main_gpu" min="0" max="16" step="1" class="mono" title="main_gpu">
+                    <input type="text" name="tensor_split" class="mono" placeholder="예: 3,1" title="tensor_split">
+                  </div>
+                </label>
+                <label class="model-only-field">
+                  <span>CPU MoE 레이어 수 (<code>--n-cpu-moe</code>)</span>
+                  <input type="number" name="n_cpu_moe" min="0" max="256" step="1" class="mono">
+                </label>
+              </div>
+
+              <div class="cfg-checks">
+                <label class="toggle-inline"><input type="checkbox" name="repack"><span>Weight Repack (AVX-512)</span></label>
+                <label class="toggle-inline"><input type="checkbox" name="op_offload"><span>Op Offload</span></label>
+                <label class="toggle-inline model-only-field"><input type="checkbox" name="mlock"><span>mlock</span></label>
+                <label class="toggle-inline model-only-field"><input type="checkbox" name="no_mmap"><span>no-mmap</span></label>
+                <label class="toggle-inline model-only-field"><input type="checkbox" name="cpu_moe"><span>CPU MoE Offload</span></label>
+              </div>
+            </section>
+
+            <!-- Card 3: Sampling & Reasoning -->
+            <section class="card">
+              <div class="card-header">
+                <div>
+                  <h3>샘플링 &amp; 추론 기본값 (<code>sampling</code> · <code>reasoning</code>)</h3>
+                  <p class="muted-xs">클라이언트가 생략한 샘플링·추론 파라미터의 서버 기본값</p>
+                </div>
+              </div>
+              <div class="cfg-grid">
+                <label>
+                  <span>Temperature (<code>--temp</code>)</span>
+                  <input type="number" name="temp" min="0" max="3" step="any" class="mono">
+                </label>
+                <label>
+                  <span>Top-P (<code>--top-p</code>)</span>
+                  <input type="number" name="top_p" min="0" max="1" step="any" class="mono">
+                </label>
+                <label>
+                  <span>Top-K (<code>--top-k</code>)</span>
+                  <input type="number" name="top_k" min="0" max="1000" step="1" class="mono">
+                </label>
+                <label>
+                  <span>Min-P (<code>--min-p</code>)</span>
+                  <input type="number" name="min_p" min="0" max="1" step="any" class="mono">
+                </label>
+                <label>
+                  <span>Repeat Penalty / Last-N</span>
+                  <div class="pair-input">
+                    <input type="number" name="repeat_penalty" min="0.5" max="2.5" step="any" class="mono" title="repeat_penalty">
+                    <input type="number" name="repeat_last_n" min="-1" max="8192" step="1" class="mono" title="repeat_last_n">
+                  </div>
+                </label>
+                <label>
+                  <span>Presence / Frequency Penalty</span>
+                  <div class="pair-input">
+                    <input type="number" name="presence_penalty" min="-2" max="2" step="any" class="mono" title="presence_penalty">
+                    <input type="number" name="frequency_penalty" min="-2" max="2" step="any" class="mono" title="frequency_penalty">
+                  </div>
+                </label>
+                <label>
+                  <span>Reasoning 모드 (<code>--reasoning</code>)</span>
+                  <select name="reasoning" class="mono">
+                    <option value="auto">auto (템플릿 자동)</option>
+                    <option value="on">on (항상 활성)</option>
+                    <option value="off">off (추론 비활성)</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Reasoning Effort (<code>--reasoning-effort</code>)</span>
+                  <select name="reasoning_effort" class="mono">
+                    <option value="">모델 기본값</option>
+                    <option value="none">none</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Reasoning Format (<code>--reasoning-format</code>)</span>
+                  <select name="reasoning_format" class="mono">
+                    <option value="auto">auto</option>
+                    <option value="deepseek">deepseek (reasoning_content 분리)</option>
+                    <option value="deepseek-legacy">deepseek-legacy (&lt;think&gt; 유지)</option>
+                    <option value="none">none</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Reasoning Budget (<code>-1</code>=무제한, <code>0</code>=즉시종료)</span>
+                  <input type="number" name="reasoning_budget" min="-1" max="262144" step="1" class="mono">
+                </label>
+              </div>
+            </section>
+
+            <!-- Card 4: Alias / Speculative / LoRA (Model) OR Startup & Auto-Update (Global) -->
+            <section class="card">
+              <div class="card-header">
+                <div>
+                  <h3 id="st-card4-title">별칭 · Speculative Decoding · 런타임 LoRA</h3>
+                  <p class="muted-xs" id="st-card4-sub">OpenAI API 별칭, 투기적 디코딩 및 연결된 LoRA 어댑터</p>
+                </div>
+              </div>
+
+              <div class="cfg-grid">
+                <label class="model-only-field">
+                  <span>OpenAI API 모델 별칭 (<code>alias</code>)</span>
+                  <input type="text" name="alias" class="mono" placeholder="선택 (예: muse-30b)">
+                </label>
+                <label>
+                  <span>Speculative Decoding (<code>--spec-type</code>)</span>
+                  <select name="spec_type" class="mono">
+                    <option value="none">none (비활성)</option>
+                    <option value="ngram-cache">ngram-cache (Zero-VRAM 가속)</option>
+                    <option value="ngram-mod">ngram-mod (Zero-VRAM)</option>
+                    <option value="ngram-simple">ngram-simple</option>
+                    <option value="draft-dflash">draft-dflash (드래프터 필요)</option>
+                    <option value="draft-dflash2">draft-dflash2</option>
+                    <option value="draft-simple">draft-simple</option>
+                    <option value="draft-eagle3">draft-eagle3</option>
+                    <option value="draft-mtp">draft-mtp</option>
+                  </select>
+                </label>
+                <label class="model-only-field">
+                  <span>드래프터 모델 경로 (<code>-md</code>)</span>
+                  <input type="text" name="drafter_path" class="mono" placeholder="선택 사항 (.gguf 경로)">
+                </label>
+                <label class="model-only-field">
+                  <span>Draft N Max (<code>--spec-draft-n-max</code>)</span>
+                  <input type="number" name="spec_draft_n_max" min="1" max="32" step="1" class="mono">
+                </label>
+                <label class="global-only-field" hidden>
+                  <span>시작 시 기본 모델 (<code>default_model</code>)</span>
+                  <select name="default_model" id="st-default-model-select" class="mono"></select>
+                </label>
+              </div>
+
+              <div class="cfg-checks global-only-field" hidden>
+                <label class="toggle-inline"><input type="checkbox" name="auto_load_default_model"><span>시작 시 기본 모델 자동 로드</span></label>
+                <label class="toggle-inline"><input type="checkbox" name="check_llama_update_on_start"><span>시작 시 llama.cpp 자동 업데이트 체크</span></label>
+                <label class="toggle-inline"><input type="checkbox" name="auto_update_llama_cpp"><span>시작 시 새 빌드 자동 설치</span></label>
+                <label class="toggle-inline"><input type="checkbox" id="st-apply-all-models"><span>저장 시 전체 기존 모델에도 ctx/kv/gpu_slot 일괄 반영</span></label>
+              </div>
+
+              <div class="cfg-loras-box model-only-field">
+                <div class="cfg-loras-head">
+                  <span>연결된 런타임 LoRA 어댑터</span>
+                  <span class="muted-xs">체크 시 <code>--lora</code>로 로드</span>
+                </div>
+                <div id="st-loras-list" class="cfg-loras-list"></div>
+              </div>
+            </section>
+          </form>
+
+          <!-- Sticky Live CLI Preview & Apply Bar -->
+          <section class="card settings-footer-card">
+            <div class="cli-preview-box model-only-field">
+              <span class="muted-xs">실시간 <code>llama-server</code> 실행 커맨드 미리보기</span>
+              <pre id="st-cli-preview" class="code-box mono"></pre>
+            </div>
+            <div class="settings-actions-row">
+              <button type="button" id="btn-st-reset" class="btn btn-ghost">기본값 복원</button>
+              <span id="st-edit-status" class="muted-xs" role="status"></span>
+              <div class="dialog-foot-right">
+                <button type="button" id="btn-st-discard" class="btn btn-ghost" hidden>최신 설정 불러오기</button>
+                <button type="button" id="btn-st-save" class="btn btn-outline">저장</button>
+                <button type="button" id="btn-st-save-reload" class="btn btn-primary">저장 &amp; 즉시 적용 (재로드)</button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 4: HUGGING FACE HUB ==================== -->
       <section role="tabpanel" id="panel-hf" aria-labelledby="tab-hf" hidden="until-found">
         <div class="panel-inner">
           <!-- Search Bar -->
@@ -481,7 +858,7 @@
       <div class="cfg-grid">
         <label>
           <span>컨텍스트 크기 (<code>-c</code>)</span>
-          <input type="number" name="ctx_size" min="512" max="1048576" step="512" class="mono" autofocus>
+          <input type="number" name="ctx_size" min="512" max="2097152" step="1" class="mono" autofocus>
         </label>
         <label>
           <span>GPU 레이어 (<code>-ngl</code>)</span>
@@ -496,7 +873,7 @@
         </label>
         <label>
           <span>VRAM 여유 마진 MiB (<code>-fitt</code>)</span>
-          <input type="number" name="fit_target_mb" min="0" max="8192" step="64" class="mono">
+          <input type="number" name="fit_target_mb" min="0" max="16384" step="1" class="mono">
         </label>
         <label>
           <span>Flash Attention (<code>-fa</code>)</span>
@@ -530,15 +907,15 @@
         </label>
         <label>
           <span>병렬 슬롯 수 (<code>-np</code>)</span>
-          <input type="number" name="parallel_slots" min="1" max="16" step="1" class="mono">
+          <input type="number" name="parallel_slots" min="1" max="32" step="1" class="mono">
         </label>
         <label>
           <span>Batch 크기 (<code>-b</code>)</span>
-          <input type="number" name="batch_size" min="128" max="16384" step="128" class="mono">
+          <input type="number" name="batch_size" min="64" max="16384" step="1" class="mono">
         </label>
         <label>
           <span>UBatch 크기 (<code>-ub</code>)</span>
-          <input type="number" name="ubatch_size" min="128" max="8192" step="128" class="mono">
+          <input type="number" name="ubatch_size" min="64" max="16384" step="1" class="mono">
         </label>
         <label>
           <span>RAM 프롬프트 캐시 MiB (<code>-cram</code>, -1=무제한)</span>
@@ -546,7 +923,7 @@
         </label>
         <label>
           <span>CPU 스레드 (<code>-t</code>, 9800X3D=8)</span>
-          <input type="number" name="threads" min="1" max="64" class="mono">
+          <input type="number" name="threads" min="1" max="128" class="mono">
         </label>
         <label>
           <span>Speculative Decoding (<code>--spec-type</code>)</span>
@@ -577,8 +954,8 @@
         <label>
           <span>기본 Temp / Top-P / Top-K</span>
           <div class="triple-input">
-            <input type="number" name="temp" step="0.05" min="0" max="3" class="mono" title="temp">
-            <input type="number" name="top_p" step="0.01" min="0" max="1" class="mono" title="top_p">
+            <input type="number" name="temp" step="any" min="0" max="3" class="mono" title="temp">
+            <input type="number" name="top_p" step="any" min="0" max="1" class="mono" title="top_p">
             <input type="number" name="top_k" step="1" min="0" max="1000" class="mono" title="top_k">
           </div>
         </label>
@@ -613,6 +990,45 @@
       <div class="dialog-foot-right">
         <button type="button" id="btn-cfg-save" class="btn btn-outline">저장</button>
         <button type="button" id="btn-cfg-save-reload" class="btn btn-primary">저장 &amp; 즉시 로드</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Basalt-Style Live JSON Config Editor -->
+  <dialog id="json-config-dialog" closedby="closerequest" aria-labelledby="json-config-title">
+    <div class="dialog-head">
+      <div>
+        <h1 id="json-config-title">통합 설정 에디터 (<code>engine_config.json</code>)</h1>
+        <p class="muted-xs mono" id="jcfg-file-path">Basalt 스타일 단축키 지원: <code>ctx</code>, <code>kv</code>, <code>gpu_slot</code>, <code>vram_reserve_mib</code>, <code>// 주석</code></p>
+      </div>
+      <div class="toolbar-actions">
+        <div class="log-filters" role="group" aria-label="에디터 보기 전환">
+          <button type="button" class="chip-btn active" id="btn-jcfg-mode-edit">JSON 편집</button>
+          <button type="button" class="chip-btn" id="btn-jcfg-mode-diff">변경 Diff <span id="jcfg-diff-badge">0</span></button>
+        </div>
+        <button type="button" class="btn btn-ghost btn-icon" id="btn-jcfg-close" aria-label="닫기">✕</button>
+      </div>
+    </div>
+
+    <div class="jcfg-body">
+      <div id="jcfg-edit-pane" class="jcfg-pane">
+        <div class="jcfg-gutter mono" id="jcfg-gutter" aria-hidden="true">1</div>
+        <textarea id="jcfg-textarea" class="jcfg-textarea mono" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="engine_config.json 내용"></textarea>
+      </div>
+      <div id="jcfg-diff-pane" class="jcfg-diff-pane mono" hidden></div>
+    </div>
+
+    <div class="jcfg-status-bar mono" role="status">
+      <span id="jcfg-status-dot" class="jcfg-dot" data-state="clean"></span>
+      <span id="jcfg-status-msg">변경 없음</span>
+    </div>
+
+    <div class="dialog-foot">
+      <button type="button" id="btn-jcfg-revert" class="btn btn-ghost" disabled>변경 취소</button>
+      <button type="button" id="btn-jcfg-refresh" class="btn btn-outline" hidden>최신 설정 불러오기</button>
+      <div class="dialog-foot-right">
+        <button type="button" id="btn-jcfg-save" class="btn btn-outline" disabled>저장 (Ctrl+S)</button>
+        <button type="button" id="btn-jcfg-save-reload" class="btn btn-primary" disabled>저장 &amp; 활성 모델 재로드</button>
       </div>
     </div>
   </dialog>

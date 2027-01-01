@@ -89,26 +89,45 @@ def _extract_timings(data: dict[str, Any]) -> dict[str, float]:
     }
 
 
-def _resolve_request_loras(body: dict[str, Any]) -> None:
-    """Allow OpenAI callers to pass per-request lora by integer id or string lora_id."""
-    raw = body.get("lora") or body.get("loras")
-    if not isinstance(raw, list) or not engine.loaded_loras:
-        return
+def _resolve_request_loras(body: dict[str, Any], inline_lora: str | None = None) -> list[dict[str, Any]]:
+    """Normalize per-request adapters and return the corresponding telemetry snapshot."""
+    by_id = {x["id"]: x for x in engine.loaded_loras}
+    by_name = {x["lora_id"].casefold(): x for x in engine.loaded_loras}
+    raw = body.get("lora", body.get("loras"))
+    if raw is None and inline_lora:
+        selected = by_name[inline_lora.casefold()]
+        raw = [{"id": selected["id"], "scale": selected["scale"] or 1.0}]
+    if raw is None:
+        return [
+            {"lora_id": x["lora_id"], "scale": x["scale"]}
+            for x in engine.loaded_loras if x["enabled"] and x["scale"] != 0
+        ]
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="lora must be an array")
+
     resolved = []
-    by_lora_id = {x["lora_id"].lower(): x["id"] for x in engine.loaded_loras}
+    snapshot = []
     for item in raw:
         if not isinstance(item, dict):
-            continue
-        scale = float(item.get("scale", 1.0))
-        if "id" in item and isinstance(item["id"], int):
-            resolved.append({"id": item["id"], "scale": scale})
-        elif "lora_id" in item:
-            idx = by_lora_id.get(str(item["lora_id"]).lower())
-            if idx is not None:
-                resolved.append({"id": idx, "scale": scale})
-    if resolved:
-        body["lora"] = resolved
-        body.pop("loras", None)
+            raise HTTPException(status_code=400, detail="Each LoRA adapter must be an object")
+        if isinstance(item.get("id"), int):
+            adapter = by_id.get(item["id"])
+        else:
+            adapter = by_name.get(str(item.get("lora_id", "")).casefold())
+        if not adapter:
+            raise HTTPException(status_code=400, detail="Requested LoRA adapter is not loaded")
+        try:
+            scale = float(item.get("scale", 1.0))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid LoRA scale") from exc
+        if not -4 <= scale <= 4:
+            raise HTTPException(status_code=400, detail="LoRA scale must be between -4 and 4")
+        resolved.append({"id": adapter["id"], "scale": scale})
+        if scale:
+            snapshot.append({"lora_id": adapter["lora_id"], "scale": scale})
+    body["lora"] = resolved
+    body.pop("loras", None)
+    return snapshot
 
 
 @router.get("/v1/models", dependencies=[Depends(verify_api_key)])
@@ -120,17 +139,22 @@ async def list_openai_models() -> dict[str, Any]:
             continue
         items.append(
             {
-                "id": m.id,
+                "id": m.config.alias.strip() if m.config.alias.strip() else m.id,
                 "object": "model",
                 "created": now,
                 "owned_by": f"local-llm-engine ({m.source})",
                 "meta": {
+                    "model_id": m.id,
+                    "alias": m.config.alias.strip(),
                     "loaded": engine.status == "ready" and engine.current_model_id == m.id,
                     "source": m.source,
                     "size_gb": m.size_gb,
                     "quantization": m.quantization,
                     "architecture": m.architecture,
                     "ctx_size": m.config.ctx_size,
+                    "kv": f"{m.config.cache_type_k}/{m.config.cache_type_v}",
+                    "gpu": m.config.gpu,
+                    "parallel_slots": m.config.parallel_slots,
                     "active_loras": engine.loaded_loras if engine.current_model_id == m.id else [],
                 },
             }
@@ -158,7 +182,7 @@ async def get_openai_model(model_id: str) -> dict[str, Any]:
     }
 
 
-async def _proxy_generation(request: Request, upstream_path: str) -> Any:
+async def _prepare_request(request: Request) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     try:
         body = await request.json()
     except Exception as exc:
@@ -168,35 +192,37 @@ async def _proxy_generation(request: Request, upstream_path: str) -> Any:
         raise HTTPException(status_code=400, detail="Request body must be a JSON object")
 
     requested_model = body.get("model")
+    if requested_model is not None and not isinstance(requested_model, str):
+        raise HTTPException(status_code=400, detail="model must be a string")
     try:
-        resolved_model, _inline_lora = await engine.ensure_model_ready(requested_model)
+        resolved_model, inline_lora = await engine.ensure_model_ready(requested_model)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     body["model"] = resolved_model
-    _resolve_request_loras(body)
+    return body, _resolve_request_loras(body, inline_lora)
+
+
+async def _proxy_generation(request: Request, upstream_path: str) -> Any:
+    body, active_loras_snap = await _prepare_request(request)
+    resolved_model = body["model"]
     is_stream = bool(body.get("stream", False))
 
     client = get_proxy_client()
     req_start = time.perf_counter()
     telemetry.active_requests += 1
-    active_loras_snap = [
-        {"lora_id": x["lora_id"], "scale": x["scale"]}
-        for x in engine.loaded_loras
-        if x.get("enabled") and x.get("scale", 0) != 0
-    ]
 
     if not is_stream:
         try:
             resp = await client.post(upstream_path, json=body)
         except httpx.HTTPError as exc:
-            telemetry.active_requests = max(0, telemetry.active_requests - 1)
             raise HTTPException(status_code=502, detail=f"llama-server upstream error: {exc}") from exc
+        finally:
+            telemetry.active_requests = max(0, telemetry.active_requests - 1)
 
         total_ms = (time.perf_counter() - req_start) * 1000.0
-        telemetry.active_requests = max(0, telemetry.active_requests - 1)
 
         try:
             data = resp.json()
@@ -226,29 +252,32 @@ async def _proxy_generation(request: Request, upstream_path: str) -> Any:
         return JSONResponse(status_code=resp.status_code, content=data)
 
     # Streaming SSE proxy with zero-buffer forwarding & live token speed tracking
+    upstream_resp = None
     try:
         upstream_req = client.build_request("POST", upstream_path, json=body)
         upstream_resp = await client.send(upstream_req, stream=True)
+        if upstream_resp.status_code != 200:
+            err_bytes = await upstream_resp.aread()
+            try:
+                err_json = json.loads(err_bytes)
+            except ValueError:
+                err_json = {"error": err_bytes.decode("utf-8", errors="replace")}
+            return JSONResponse(status_code=upstream_resp.status_code, content=err_json)
     except httpx.HTTPError as exc:
-        telemetry.active_requests = max(0, telemetry.active_requests - 1)
         raise HTTPException(status_code=502, detail=f"llama-server stream error: {exc}") from exc
-
-    if upstream_resp.status_code != 200:
-        err_bytes = await upstream_resp.aread()
-        await upstream_resp.aclose()
-        telemetry.active_requests = max(0, telemetry.active_requests - 1)
-        try:
-            err_json = json.loads(err_bytes.decode("utf-8", errors="replace"))
-        except Exception:
-            err_json = {"error": err_bytes.decode("utf-8", errors="replace")}
-        return JSONResponse(status_code=upstream_resp.status_code, content=err_json)
+    finally:
+        # Only a 200 response hands ownership of the stream to event_stream().
+        if upstream_resp is None or upstream_resp.status_code != 200:
+            telemetry.active_requests = max(0, telemetry.active_requests - 1)
+            if upstream_resp is not None:
+                await upstream_resp.aclose()
 
     async def event_stream() -> AsyncIterator[bytes]:
         first_token_time: Optional[float] = None
         last_live_emit = 0.0
         chunk_tokens = 0
         final_timings: dict[str, float] = {}
-        line_buf = ""
+        line_buf = b""
 
         try:
             async for raw_chunk in upstream_resp.aiter_bytes():
@@ -259,10 +288,10 @@ async def _proxy_generation(request: Request, upstream_path: str) -> Any:
 
                 # Parse SSE lines incrementally for live TTFT & tok/s telemetry
                 now = time.perf_counter()
-                line_buf += raw_chunk.decode("utf-8", errors="ignore")
-                while "\n" in line_buf:
-                    line, line_buf = line_buf.split("\n", 1)
-                    line = line.strip()
+                line_buf += raw_chunk
+                while b"\n" in line_buf:
+                    raw_line, line_buf = line_buf.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line.startswith("data:"):
                         continue
                     payload_str = line[5:].strip()
@@ -302,10 +331,11 @@ async def _proxy_generation(request: Request, upstream_path: str) -> Any:
                                 if v > 0:
                                     final_timings[k] = v
         finally:
-            await upstream_resp.aclose()
             telemetry.active_requests = max(0, telemetry.active_requests - 1)
-            telemetry.live_decode_active = False
-            telemetry.live_prefill_active = False
+            if not telemetry.active_requests:
+                telemetry.live_decode_active = False
+                telemetry.live_prefill_active = False
+            await upstream_resp.aclose()
 
             end_t = time.perf_counter()
             total_ms = (end_t - req_start) * 1000.0
@@ -370,20 +400,10 @@ async def responses_api(request: Request) -> Any:
 
 @router.post("/v1/embeddings", dependencies=[Depends(verify_api_key)])
 async def embeddings(request: Request) -> Any:
-    body = await request.json()
-    requested_model = body.get("model") if isinstance(body, dict) else None
-    try:
-        resolved_model, _ = await engine.ensure_model_ready(requested_model)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-    if isinstance(body, dict):
-        body["model"] = resolved_model
+    body, _ = await _prepare_request(request)
     client = get_proxy_client()
     try:
         resp = await client.post("/v1/embeddings", json=body)
         return JSONResponse(status_code=resp.status_code, content=resp.json())
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(status_code=502, detail=f"llama-server embeddings error: {exc}") from exc

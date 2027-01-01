@@ -29,6 +29,25 @@ _RE_KV_BUF = re.compile(r"CUDA0 KV buffer size\s*=\s*([\d.]+)\s*MiB")
 _RE_SLOTS_INIT = re.compile(r"n_slots\s*=\s*(\d+),\s*n_ctx_slot\s*=\s*(\d+),\s*kv_unified\s*=\s*'?(true|false)'?")
 
 
+def _normalize_device_arg(gpu_spec: str) -> str:
+    """Convert Basalt-style GPU selector ('0', '0,1', 'CUDA0', 'none', 'auto') to llama-server --device."""
+    raw = (gpu_spec or "").strip()
+    if not raw or raw.lower() == "auto":
+        return ""
+    if raw.lower() in ("none", "cpu"):
+        return "none"
+    parts = []
+    for tok in raw.split(","):
+        t = tok.strip()
+        if not t:
+            continue
+        if t.isdigit():
+            parts.append(f"CUDA{t}")
+        else:
+            parts.append(t)
+    return ",".join(parts)
+
+
 def build_llama_args(
     entry: ModelEntry,
     cfg: ModelLaunchConfig,
@@ -68,6 +87,18 @@ def build_llama_args(
         f"{cfg.top_p:.3g}",
         "--top-k",
         str(cfg.top_k),
+        "--min-p",
+        f"{cfg.min_p:.3g}",
+        "--repeat-penalty",
+        f"{cfg.repeat_penalty:.3g}",
+        "--repeat-last-n",
+        str(cfg.repeat_last_n),
+        "--presence-penalty",
+        f"{cfg.presence_penalty:.3g}",
+        "--frequency-penalty",
+        f"{cfg.frequency_penalty:.3g}",
+        "--reasoning",
+        cfg.reasoning,
         "--reasoning-format",
         cfg.reasoning_format,
         "--jinja",
@@ -76,18 +107,31 @@ def build_llama_args(
         "--no-webui",
     ]
 
+    if cfg.threads_batch and cfg.threads_batch > 0:
+        args.extend(["-tb", str(cfg.threads_batch)])
+
+    dev_arg = _normalize_device_arg(cfg.gpu)
+    if dev_arg:
+        args.extend(["--device", dev_arg])
+    if cfg.main_gpu and cfg.main_gpu > 0:
+        args.extend(["-mg", str(cfg.main_gpu)])
+    if (cfg.tensor_split or "").strip():
+        args.extend(["-ts", cfg.tensor_split.strip()])
+
     # GPU offload + auto VRAM fit
     if cfg.fit == "on":
         args.extend(["-fit", "on", "-fitt", str(cfg.fit_target_mb)])
     else:
         args.extend(["-fit", "off"])
 
-    if cfg.ngl and cfg.ngl.lower() != "auto":
+    if dev_arg != "none" and cfg.ngl and cfg.ngl.lower() != "auto":
         args.extend(["-ngl", cfg.ngl])
 
     # Batching, unified KV & prompt cache
     args.append("-cb" if cfg.cont_batching else "-nocb")
     args.append("-kvu" if cfg.kv_unified else "-no-kvu")
+    if cfg.kv_unified and cfg.kv_unified_per_slot and cfg.kv_unified_per_slot > 0:
+        args.extend(["--kv-unified-per-slot", str(cfg.kv_unified_per_slot)])
     args.append("--cache-prompt" if cfg.cache_prompt else "--no-cache-prompt")
     args.append("--repack" if cfg.repack else "--no-repack")
     args.append("--op-offload" if cfg.op_offload else "--no-op-offload")
@@ -105,6 +149,8 @@ def build_llama_args(
 
     if cfg.reasoning_effort:
         args.extend(["--reasoning-effort", cfg.reasoning_effort])
+    if cfg.reasoning_budget is not None and cfg.reasoning_budget >= 0:
+        args.extend(["--reasoning-budget", str(cfg.reasoning_budget)])
 
     # Speculative decoding (either zero-VRAM ngram lookup or draft model)
     if cfg.spec_type and cfg.spec_type != "none":
@@ -147,6 +193,7 @@ class LlamaServerManager:
 
         self.status: str = "stopped"  # stopped | loading | ready | switching | error
         self.current_model_id: Optional[str] = None
+        self._active_model: ModelEntry | None = None
         self.target_model_id: Optional[str] = None
         self.last_error: str = ""
         self.started_at: Optional[float] = None
@@ -154,29 +201,56 @@ class LlamaServerManager:
         self.launch_command: list[str] = []
         self.loaded_loras: list[dict[str, Any]] = []  # [{id, lora_id, path, scale, enabled}]
         self.binary_path: Optional[Path] = settings.resolved_llama_bin
+        self.devices: list[dict[str, str]] = []
+
+    async def probe_devices(self) -> list[dict[str, str]]:
+        """Query llama-server --list-devices once to list real CUDA/Vulkan/CPU targets."""
+        self.binary_path = settings.resolved_llama_bin
+        if not self.binary_path or not self.binary_path.is_file():
+            return []
+        try:
+            env = os.environ.copy()
+            env["PATH"] = str(self.binary_path.parent) + os.pathsep + env.get("PATH", "")
+            proc = await asyncio.create_subprocess_exec(
+                str(self.binary_path),
+                "--list-devices",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+            text = (stdout or b"").decode("utf-8", errors="replace") + "\n" + (stderr or b"").decode("utf-8", errors="replace")
+            found: list[dict[str, str]] = []
+            for line in text.splitlines():
+                m = re.match(r"^\s*([A-Za-z0-9_]+):\s+(.+?)\s*$", line)
+                if m and m.group(1).lower() != "available devices":
+                    found.append({"id": m.group(1), "label": m.group(2)})
+            self.devices = found
+        except Exception:
+            pass
+        return self.devices
+
+    @property
+    def reload_required(self) -> bool:
+        active = self._active_model
+        if self.status != "ready" or not active:
+            return False
+        saved = registry.models.get(active.id)
+        if not saved:
+            return False
+        # An API alias changes immediately without touching llama-server.
+        return (
+            saved.path != active.path
+            or saved.config.model_dump(exclude={"alias"}) != active.config.model_dump(exclude={"alias"})
+        )
 
     def get_state(self) -> dict[str, Any]:
         active_cfg = None
-        if self.current_model_id:
-            entry = registry.get_model(self.current_model_id)
-            if entry:
-                c = entry.config
-                active_cfg = {
-                    "ctx_size": c.ctx_size,
-                    "parallel_slots": c.parallel_slots,
-                    "cache_type_k": c.cache_type_k,
-                    "cache_type_v": c.cache_type_v,
-                    "flash_attn": c.flash_attn,
-                    "kv_unified": c.kv_unified,
-                    "batch_size": c.batch_size,
-                    "ubatch_size": c.ubatch_size,
-                    "spec_type": c.spec_type,
-                    "ngl": c.ngl,
-                    "size_gb": entry.size_gb,
-                    "quantization": entry.quantization,
-                    "architecture": entry.architecture,
-                    "block_count": entry.block_count,
-                }
+        active = self._active_model
+        if active:
+            active_cfg = active.config.model_dump(exclude={"loras"})
+            active_cfg["alias"] = registry.models.get(active.id, active).config.alias
+            active_cfg.update(active.model_dump(include={"size_gb", "quantization", "architecture", "block_count"}))
         return {
             "status": self.status,
             "current_model_id": self.current_model_id,
@@ -188,6 +262,7 @@ class LlamaServerManager:
             "load_time_ms": round(self.load_time_ms, 1),
             "loaded_loras": self.loaded_loras,
             "active_config": active_cfg,
+            "reload_required": self.reload_required,
             "binary_path": str(self.binary_path) if self.binary_path else "",
             "llama_url": settings.llama_base_url,
             "launch_command": " ".join(self.launch_command),
@@ -234,8 +309,17 @@ class LlamaServerManager:
             await asyncio.gather(*self._reader_tasks, return_exceptions=True)
         self._reader_tasks.clear()
 
+        self._clear_active_state()
+
+    def _clear_active_state(self) -> None:
+        self._active_model = None
+        self.current_model_id = None
         self.loaded_loras = []
         self.started_at = None
+        self.load_time_ms = 0.0
+        telemetry.slots = []
+        telemetry.kv_cache_ratio = 0.0
+        telemetry.llama_prom = {}
         telemetry.vram_model_mb = 0.0
         telemetry.vram_kv_mb = 0.0
         telemetry.offloaded_layers = ""
@@ -246,7 +330,6 @@ class LlamaServerManager:
         async with self._lock:
             await self._terminate_current()
             self.status = "stopped"
-            self.current_model_id = None
             self.target_model_id = None
             self.last_error = ""
             self.launch_command = []
@@ -269,16 +352,24 @@ class LlamaServerManager:
             if not Path(entry.path).is_file():
                 raise FileNotFoundError(f"Model file missing on disk: {entry.path}")
 
-            self.binary_path = settings.resolved_llama_bin
-            if not self.binary_path or not self.binary_path.is_file():
-                self.status = "error"
+            binary_path = settings.resolved_llama_bin
+            if not binary_path or not binary_path.is_file():
+                if self.status != "ready":
+                    self.status = "error"
                 self.last_error = "llama-server.exe not found (set LLAMA_BIN or place in ./bin/llama-cpp/)"
                 telemetry.add_log("gateway", self.last_error, level="error")
                 await self._broadcast_state()
                 raise FileNotFoundError(self.last_error)
+            self.binary_path = binary_path
 
+            # Snapshot before the first await. The registry can be edited or
+            # rescanned while the process starts and while it is running.
+            entry = entry.model_copy(deep=True)
             cfg = entry.config
             target_loras = lora_overrides if lora_overrides is not None else cfg.loras
+            for adapter in target_loras:
+                if adapter.enabled and adapter.scale and not Path(adapter.path).is_file():
+                    raise FileNotFoundError(f"LoRA file missing on disk: {adapter.path}")
 
             # If already loaded with the same model & same attached LoRA file paths, just live-update scales!
             if (
@@ -288,71 +379,45 @@ class LlamaServerManager:
                 and self._proc
                 and self._proc.returncode is None
                 and self._same_lora_files(target_loras)
+                and self._active_model
+                and self._active_model.path == entry.path
+                and self._active_model.config.model_dump(exclude={"alias", "loras"})
+                == cfg.model_dump(exclude={"alias", "loras"})
             ):
                 if target_loras:
                     await self._apply_lora_scales_unlocked(target_loras)
+                self._active_model = entry
+                await self._broadcast_state()
                 return self.get_state()
 
             was_loaded = self.current_model_id is not None
             self.status = "switching" if was_loaded else "loading"
             self.target_model_id = entry.id
             self.last_error = ""
-            await self._broadcast_state()
-
-            await self._terminate_current()
-            # Brief settle for CUDA driver VRAM reclamation when switching large models
-            if was_loaded:
-                await asyncio.sleep(0.4)
-
-            args = build_llama_args(entry, cfg, target_loras)
-            cmd = [str(self.binary_path), *args]
-            self.launch_command = cmd
-
-            telemetry.add_log(
-                "gateway",
-                f"Loading model '{entry.id}' ({entry.size_gb} GB, ctx={cfg.ctx_size}, kv={cfg.cache_type_k}/{cfg.cache_type_v}, fa={cfg.flash_attn}, np={cfg.parallel_slots}, loras={len(target_loras)})",
-                level="info",
-            )
-
-            env = os.environ.copy()
-            # Ensure DLLs in llama-server directory are resolvable
-            bin_dir = str(self.binary_path.parent)
-            env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
-
-            t0 = time.perf_counter()
-            self._proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(ROOT_DIR),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-
-            self._reader_tasks = [
-                asyncio.create_task(self._read_stream(self._proc.stdout, "llama")),
-                asyncio.create_task(self._read_stream(self._proc.stderr, "llama")),
-            ]
-
-            ready = await self._wait_until_ready(self._proc, timeout=180.0)
-            if not ready:
-                rc = self._proc.returncode if self._proc else -1
-                await self._terminate_current()
-                self.status = "error"
-                self.current_model_id = None
-                self.last_error = f"llama-server failed to start for '{entry.id}' (exit code {rc}). Check server logs."
-                telemetry.add_log("gateway", self.last_error, level="error")
+            try:
                 await self._broadcast_state()
-                raise RuntimeError(self.last_error)
+                await self._terminate_current()
+                if was_loaded:
+                    await asyncio.sleep(0.4)  # Allow the CUDA driver to reclaim VRAM.
+                await self._start_process(entry, target_loras)
+            except (Exception, asyncio.CancelledError) as exc:
+                await self._terminate_current()
+                self.target_model_id = None
+                if isinstance(exc, asyncio.CancelledError):
+                    self.status = "stopped"
+                else:
+                    self.status = "error"
+                    self.last_error = str(exc)
+                    telemetry.add_log("gateway", self.last_error, level="error")
+                await self._broadcast_state()
+                raise
 
-            self.load_time_ms = (time.perf_counter() - t0) * 1000.0
             self.current_model_id = entry.id
+            self._active_model = entry
             self.target_model_id = None
             self.started_at = time.time()
             self.status = "ready"
-
-            # Sync & apply initial LoRA scales immediately after health check passes
-            await self._sync_and_apply_loras_unlocked(target_loras)
-
+            assert self._proc is not None
             self._watch_task = asyncio.create_task(self._watch_process(self._proc))
             telemetry.add_log(
                 "gateway",
@@ -361,6 +426,46 @@ class LlamaServerManager:
             )
             await self._broadcast_state()
             return self.get_state()
+
+    async def _start_process(self, entry: ModelEntry, target_loras: list[AttachedLora]) -> None:
+        cfg = entry.config
+        args = build_llama_args(entry, cfg, target_loras)
+        cmd = [str(self.binary_path), *args]
+        self.launch_command = cmd
+
+        telemetry.add_log(
+            "gateway",
+            f"Loading model '{entry.id}' ({entry.size_gb} GB, ctx={cfg.ctx_size}, kv={cfg.cache_type_k}/{cfg.cache_type_v}, fa={cfg.flash_attn}, np={cfg.parallel_slots}, loras={len(target_loras)})",
+            level="info",
+        )
+
+        env = os.environ.copy()
+        # Ensure DLLs in llama-server directory are resolvable
+        bin_dir = str(self.binary_path.parent)
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+
+        t0 = time.perf_counter()
+        self._proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(ROOT_DIR),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+
+        self._reader_tasks = [
+            asyncio.create_task(self._read_stream(self._proc.stdout, "llama")),
+            asyncio.create_task(self._read_stream(self._proc.stderr, "llama")),
+        ]
+
+        ready = await self._wait_until_ready(self._proc, timeout=180.0)
+        if not ready:
+            rc = self._proc.returncode if self._proc else -1
+            reason = f"exit code {rc}" if rc is not None else "timed out after 180s"
+            raise RuntimeError(f"llama-server failed to start for '{entry.id}' ({reason}). Check server logs.")
+
+        await self._sync_and_apply_loras_unlocked(target_loras)
+        self.load_time_ms = (time.perf_counter() - t0) * 1000.0
 
     def _same_lora_files(self, target_loras: list[AttachedLora]) -> bool:
         loaded_paths = [Path(x["path"]).resolve() for x in self.loaded_loras if x.get("path")]
@@ -387,8 +492,7 @@ class LlamaServerManager:
         if self._proc is proc:
             self.status = "error" if rc != 0 else "stopped"
             self.last_error = f"llama-server exited unexpectedly with code {rc}" if rc != 0 else ""
-            self.current_model_id = None
-            self.loaded_loras = []
+            self._clear_active_state()
             telemetry.add_log("gateway", f"llama-server process exited (code={rc})", level="error" if rc != 0 else "info")
             await self._broadcast_state()
 
@@ -450,101 +554,87 @@ class LlamaServerManager:
 
             telemetry.add_log(source, line, level=level)
 
+    async def _post_loras(self, adapters: list[dict[str, Any]]) -> None:
+        """Send a proposed state, publishing it only after llama-server accepts it."""
+        payload = [
+            {"id": item["id"], "scale": item["scale"] if item["enabled"] else 0.0}
+            for item in adapters
+        ]
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
+            response = await client.post(f"{settings.llama_base_url}/lora-adapters", json=payload)
+            if response.status_code != 200:
+                raise RuntimeError(f"Failed to update LoRA adapters ({response.status_code}): {response.text}")
+        self.loaded_loras = adapters
+        telemetry.add_log("gateway", f"Applied runtime LoRA adapters: {payload}", level="info")
+
     async def _sync_and_apply_loras_unlocked(self, target_loras: list[AttachedLora]) -> None:
         valid = [item for item in target_loras if Path(item.path).is_file()]
         if not valid:
-            self.loaded_loras = []
             return
         async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
             try:
                 r = await client.get(f"{settings.llama_base_url}/lora-adapters")
                 server_adapters = r.json() if r.status_code == 200 else []
-            except Exception:
+            except (httpx.HTTPError, ValueError):
                 server_adapters = []
 
-            self.loaded_loras = []
-            payload = []
-            for idx, item in enumerate(valid):
-                adapter_id = server_adapters[idx]["id"] if idx < len(server_adapters) else idx
-                eff_scale = float(item.scale) if item.enabled else 0.0
-                payload.append({"id": adapter_id, "scale": eff_scale})
-                self.loaded_loras.append(
-                    {
-                        "id": adapter_id,
-                        "lora_id": item.lora_id,
-                        "path": item.path,
-                        "scale": float(item.scale),
-                        "enabled": bool(item.enabled),
-                    }
-                )
-
-            if payload:
-                resp = await client.post(f"{settings.llama_base_url}/lora-adapters", json=payload)
-                if resp.status_code == 200:
-                    telemetry.add_log("gateway", f"Applied {len(payload)} runtime LoRA adapter(s): {payload}", level="info")
-                else:
-                    telemetry.add_log("gateway", f"POST /lora-adapters returned {resp.status_code}: {resp.text}", level="warn")
+        await self._post_loras([
+            {**item.model_dump(), "id": server_adapters[i]["id"] if i < len(server_adapters) else i}
+            for i, item in enumerate(valid)
+        ])
 
     async def _apply_lora_scales_unlocked(self, target_loras: list[AttachedLora]) -> None:
-        by_path = {str(Path(x.path).resolve()): x for x in target_loras}
-        payload = []
-        for loaded in self.loaded_loras:
-            p = str(Path(loaded["path"]).resolve())
-            if p in by_path:
-                loaded["scale"] = float(by_path[p].scale)
-                loaded["enabled"] = bool(by_path[p].enabled)
-            eff_scale = loaded["scale"] if loaded["enabled"] else 0.0
-            payload.append({"id": loaded["id"], "scale": eff_scale})
-
-        if not payload:
-            return
-        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
-            resp = await client.post(f"{settings.llama_base_url}/lora-adapters", json=payload)
-            if resp.status_code != 200:
-                raise RuntimeError(f"Failed to update LoRA adapters ({resp.status_code}): {resp.text}")
-        telemetry.add_log("gateway", f"Hot-swapped LoRA scales (0ms reload): {payload}", level="info")
-        await self._broadcast_state()
+        by_path = {Path(x.path).resolve(): x for x in target_loras}
+        proposed = [
+            {**by_path[Path(x["path"]).resolve()].model_dump(), "id": x["id"]}
+            for x in self.loaded_loras
+        ]
+        if proposed != self.loaded_loras:
+            await self._post_loras(proposed)
 
     async def apply_live_loras(self, updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Instantly adjust loaded LoRA scales/toggles without restarting llama-server."""
+        """Apply dashboard updates without overwriting other pending settings."""
         async with self._lock:
-            if self.status != "ready":
+            if self.status != "ready" or not self._active_model:
                 raise RuntimeError("No active model running to apply live LoRAs")
-            by_id = {int(u["id"]): u for u in updates if "id" in u}
-            by_lora_id = {str(u["lora_id"]): u for u in updates if "lora_id" in u}
-            payload = []
-            for loaded in self.loaded_loras:
-                upd = by_id.get(loaded["id"]) or by_lora_id.get(loaded["lora_id"])
-                if upd is not None:
-                    if "scale" in upd:
-                        loaded["scale"] = float(upd["scale"])
-                    if "enabled" in upd:
-                        loaded["enabled"] = bool(upd["enabled"])
-                eff_scale = loaded["scale"] if loaded["enabled"] else 0.0
-                payload.append({"id": loaded["id"], "scale": eff_scale})
+            proposed = [dict(item) for item in self.loaded_loras]
+            for update in updates:
+                match = next((
+                    item for item in proposed
+                    if ("id" in update or "lora_id" in update)
+                    and update.get("id", item["id"]) == item["id"]
+                    and update.get("lora_id", item["lora_id"]) == item["lora_id"]
+                ), None)
+                if not match:
+                    raise ValueError("LoRA adapter is not loaded. Refresh the adapter list.")
+                match["scale"] = float(update.get("scale", match["scale"]))
+                match["enabled"] = bool(update.get("enabled", match["enabled"]))
+            if not updates:
+                return self.loaded_loras
 
-            if payload:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
-                    resp = await client.post(f"{settings.llama_base_url}/lora-adapters", json=payload)
-                    if resp.status_code != 200:
-                        raise RuntimeError(f"llama-server /lora-adapters error {resp.status_code}: {resp.text}")
+            previous = self.loaded_loras
+            await self._post_loras(proposed)
+            # Only change scales on attached adapters. An inline @lora can be
+            # resident for requests without being part of the saved defaults.
+            by_path = {Path(x["path"]).resolve(): x for x in proposed}
 
-            # Persist updated scales back to the current model's config
-            if self.current_model_id:
-                entry = registry.get_model(self.current_model_id)
-                if entry:
-                    entry.config.loras = [
-                        AttachedLora(
-                            lora_id=x["lora_id"],
-                            path=x["path"],
-                            scale=x["scale"],
-                            enabled=x["enabled"],
-                        )
-                        for x in self.loaded_loras
-                    ]
-                    registry.update_model_config(entry.id, entry.config)
+            def with_scales(cfg: ModelLaunchConfig) -> ModelLaunchConfig:
+                new = cfg.model_copy(deep=True)
+                for adapter in new.loras:
+                    live = by_path.get(Path(adapter.path).resolve())
+                    if live:
+                        adapter.scale = live["scale"]
+                        adapter.enabled = live["enabled"]
+                return new
 
-            telemetry.add_log("gateway", f"Live LoRA update applied (zero restart): {payload}", level="info")
+            entry = registry.models.get(self._active_model.id)
+            if entry:
+                try:
+                    registry.update_model_config(entry.id, with_scales(entry.config))
+                except Exception:
+                    await self._post_loras(previous)
+                    raise
+            self._active_model.config = with_scales(self._active_model.config)
             await self._broadcast_state()
             return self.loaded_loras
 
@@ -575,31 +665,24 @@ class LlamaServerManager:
             # If user passed an unknown model string while a model is loaded, raise 404 clearly
             raise KeyError(f"Requested model '{target_id}' is not installed locally")
 
-        # If inline @lora was requested and not attached, attach it temporarily or switch cleanly
+        # Make the adapter available, but leave the global scale unchanged.
+        # The proxy sends the selected id/scale with this one request.
         if inline_lora:
             lora_entry = registry.get_lora(inline_lora)
-            if not lora_entry:
+            if not lora_entry or not Path(lora_entry.path).is_file():
                 raise KeyError(f"Requested LoRA adapter '{inline_lora}' not found")
-            already_attached = any(
-                Path(x["path"]).resolve() == Path(lora_entry.path).resolve() for x in self.loaded_loras
-            )
-            if not already_attached or self.current_model_id != entry.id or self.status != "ready":
-                loras = [
-                    AttachedLora(lora_id=lora_entry.id, path=lora_entry.path, scale=1.0, enabled=True)
-                ]
+            path = Path(lora_entry.path).resolve()
+            if self.current_model_id != entry.id or self.status != "ready" or not any(
+                Path(x["path"]).resolve() == path for x in self.loaded_loras
+            ):
+                loras = list(entry.config.loras)
+                if not any(Path(x.path).resolve() == path for x in loras):
+                    loras.append(AttachedLora(lora_id=lora_entry.id, path=lora_entry.path, enabled=False))
                 await self.load_model(entry.id, lora_overrides=loras)
-            else:
-                await self.apply_live_loras(
-                    [
-                        {
-                            "id": x["id"],
-                            "enabled": Path(x["path"]).resolve() == Path(lora_entry.path).resolve(),
-                            "scale": x["scale"] if x["scale"] > 0 else 1.0,
-                        }
-                        for x in self.loaded_loras
-                    ]
-                )
-            return entry.id, lora_entry.id
+            for item in self.loaded_loras:
+                if Path(item["path"]).resolve() == path:
+                    return entry.id, item["lora_id"]
+            raise RuntimeError(f"LoRA adapter '{inline_lora}' could not be loaded")
 
         if self.status != "ready" or self.current_model_id != entry.id:
             await self.load_model(entry.id)

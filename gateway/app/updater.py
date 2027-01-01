@@ -15,6 +15,7 @@ import aiofiles
 import httpx
 
 from .config import ROOT_DIR, detect_llama_server_binary, settings
+from .registry import registry
 from .telemetry import telemetry
 
 _RE_BUILD = re.compile(r"\bbuild\s+(\d+)\b", re.IGNORECASE)
@@ -48,8 +49,6 @@ class UpdaterState:
     release_url: str = ""
     release_notes: str = ""
     update_available: bool = False
-    auto_check_on_start: bool = True
-    auto_install_on_start: bool = False
     checked_at: Optional[str] = None
     main_asset: Optional[dict[str, Any]] = None
     cudart_asset: Optional[dict[str, Any]] = None
@@ -206,14 +205,15 @@ class LlamaCppUpdater:
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
-        self.state = UpdaterState(
-            repo=settings.llama_github_repo,
-            auto_check_on_start=settings.check_llama_update_on_start,
-            auto_install_on_start=settings.auto_update_llama_cpp,
-        )
+        self.state = UpdaterState(repo=settings.llama_github_repo)
 
     def get_state(self) -> dict[str, Any]:
-        return asdict(self.state)
+        startup = registry.startup_settings
+        return {
+            **asdict(self.state),
+            "auto_check_on_start": startup.check_llama_update_on_start,
+            "auto_install_on_start": startup.check_llama_update_on_start and startup.auto_update_llama_cpp,
+        }
 
     def _headers(self) -> dict[str, str]:
         headers = {

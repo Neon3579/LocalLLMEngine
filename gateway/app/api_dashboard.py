@@ -7,9 +7,10 @@ from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconn
 from pydantic import BaseModel, Field
 
 from .config import get_lan_ip, settings
+from .config_store import read_config_response, serialize_config_document, validate_config_text
 from .engine import engine
 from .hf_hub import hf_hub
-from .registry import AttachedLora, ModelLaunchConfig, registry
+from .registry import AttachedLora, ConfigConflictError, GlobalEngineDefaults, ModelLaunchConfig, registry
 from .telemetry import telemetry
 from .updater import updater
 
@@ -22,6 +23,20 @@ class LoadModelRequest(BaseModel):
 
 class UpdateConfigRequest(BaseModel):
     config: ModelLaunchConfig
+    revision: str | None = None
+    reload_if_active: bool = False
+
+
+class UpdateGlobalEngineRequest(BaseModel):
+    engine: GlobalEngineDefaults
+    revision: str | None = None
+    apply_to_all_models: bool = False
+    reload_if_active: bool = False
+
+
+class ConfigTextRequest(BaseModel):
+    text: str
+    revision: str | None = None
     reload_if_active: bool = False
 
 
@@ -54,6 +69,22 @@ class HFTokenRequest(BaseModel):
     token: str
 
 
+def _check_revision(revision: str | None) -> None:
+    if revision is not None and revision != serialize_config_document()[1]:
+        raise HTTPException(status_code=409, detail="편집 중 설정이 변경되었습니다. 최신 설정을 불러온 뒤 다시 시도하세요.")
+
+
+async def _reload_after_save(requested: bool, model_id: str | None = None) -> str | None:
+    """Saving is already committed. Report any reload failure separately."""
+    current = engine.current_model_id
+    if requested and current and engine.status == "ready" and model_id in (None, current):
+        try:
+            await engine.load_model(current, force_reload=True)
+        except Exception as exc:
+            return str(exc) or type(exc).__name__
+    return None
+
+
 def _vram_fit_status(size_gb: float) -> str:
     total_gb = (telemetry.gpu.vram_total_mb / 1024.0) if telemetry.gpu.vram_total_mb > 0 else 16.0
     if size_gb <= total_gb * 0.72:
@@ -70,6 +101,8 @@ async def get_status() -> dict[str, Any]:
         "engine": engine.get_state(),
         "telemetry": telemetry.snapshot(),
         "updater": updater.get_state(),
+        "devices": engine.devices,
+        "global_defaults": registry.global_defaults.model_dump(),
         "server": {
             "host": settings.gateway_host,
             "port": settings.gateway_port,
@@ -103,6 +136,9 @@ async def get_models() -> dict[str, Any]:
         models_out.append(d)
     return {
         "models": models_out,
+        "revision": serialize_config_document()[1],
+        "global_defaults": registry.global_defaults.model_dump(),
+        "reload_required": engine.reload_required,
         "current_model_id": engine.current_model_id,
         "engine_status": engine.status,
     }
@@ -136,15 +172,16 @@ async def load_model(model_id: str, body: Optional[LoadModelRequest] = None) -> 
 
 @router.put("/api/models/{model_id:path}/config")
 async def update_model_config(model_id: str, body: UpdateConfigRequest) -> dict[str, Any]:
+    _check_revision(body.revision)
     try:
         entry = registry.update_model_config(model_id, body.config)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     telemetry.add_log("gateway", f"Saved optimization config for '{entry.id}'.", level="info")
-    if body.reload_if_active and engine.current_model_id == entry.id and engine.status == "ready":
-        await engine.load_model(entry.id, force_reload=True)
-    return {"model": entry.model_dump(), "cli_preview": engine.preview_command(entry.id)}
+    await telemetry.broadcast({"type": "registry_updated"})
+    error = await _reload_after_save(body.reload_if_active, entry.id)
+    return {"model": entry.model_dump(), "cli_preview": engine.preview_command(entry.id), "reload_error": error}
 
 
 @router.post("/api/models/{model_id:path}/reset-config")
@@ -154,6 +191,7 @@ async def reset_model_config(model_id: str) -> dict[str, Any]:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     telemetry.add_log("gateway", f"Reset '{entry.id}' to Hermes/hardware defaults.", level="info")
+    await telemetry.broadcast({"type": "registry_updated"})
     return {"model": entry.model_dump(), "cli_preview": engine.preview_command(entry.id)}
 
 
@@ -168,8 +206,7 @@ async def apply_optimization_preset(
 
     cfg = entry.config.model_copy(deep=True)
     if preset_name == "balanced":
-        entry = registry.reset_model_config(entry.id)
-        return {"model": entry.model_dump(), "cli_preview": engine.preview_command(entry.id)}
+        return await reset_model_config(entry.id)
     elif preset_name == "speed":
         cfg.parallel_slots = 1
         cfg.flash_attn = "on"
@@ -205,6 +242,7 @@ async def apply_optimization_preset(
         cfg.cache_ram_mb = 16384
 
     updated = registry.update_model_config(entry.id, cfg)
+    await telemetry.broadcast({"type": "registry_updated"})
     telemetry.add_log("gateway", f"Applied '{preset_name}' optimization preset to '{entry.id}'.", level="info")
     return {"model": updated.model_dump(), "cli_preview": engine.preview_command(updated.id)}
 
@@ -215,6 +253,62 @@ async def preview_model_cmd(model_id: str, config: ModelLaunchConfig) -> dict[st
     if not cmd:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
     return {"command": cmd}
+
+
+# ==============================================================================
+# Basalt-Style Unified Config & Global Engine Settings Endpoints
+# ==============================================================================
+
+
+@router.get("/api/config/global")
+async def get_global_config() -> dict[str, Any]:
+    return {
+        "engine": registry.global_defaults.model_dump(),
+        "devices": engine.devices or await engine.probe_devices(),
+    }
+
+
+@router.put("/api/config/global")
+async def update_global_config(body: UpdateGlobalEngineRequest) -> dict[str, Any]:
+    _check_revision(body.revision)
+    updated = registry.update_global_defaults(body.engine, apply_to_all_models=body.apply_to_all_models)
+    await telemetry.broadcast({"type": "update_status", "updater": updater.get_state()})
+    telemetry.add_log(
+        "gateway",
+        f"Saved global engine defaults (ctx={updated.ctx_size}, kv={updated.cache_type_k}/{updated.cache_type_v}, gpu={updated.gpu}, slots={updated.parallel_slots}, apply_all={body.apply_to_all_models}).",
+        level="info",
+    )
+    await telemetry.broadcast({"type": "registry_updated"})
+    error = await _reload_after_save(body.reload_if_active)
+    return {"engine": updated.model_dump(), "server_engine": engine.get_state(), "reload_error": error}
+
+
+@router.post("/api/config/read")
+async def config_read() -> dict[str, Any]:
+    return read_config_response()
+
+
+@router.post("/api/config/check")
+async def config_check(body: ConfigTextRequest) -> dict[str, Any]:
+    res = validate_config_text(body.text)
+    _, rev = serialize_config_document()
+    return {"ok": res["ok"], "problems": res["problems"], "revision": rev}
+
+
+@router.post("/api/config/save")
+async def config_save(body: ConfigTextRequest) -> dict[str, Any]:
+    _check_revision(body.revision)
+    res = validate_config_text(body.text)
+    if not res["ok"]:
+        raise HTTPException(status_code=422, detail={"message": "Config validation failed", "problems": res["problems"]})
+
+    registry.replace_all_from_document(res["engine"], res["models"])
+    saved = read_config_response()
+    await telemetry.broadcast({"type": "update_status", "updater": updater.get_state()})
+    telemetry.add_log("gateway", "Saved unified engine_config.json via Config Editor.", level="info")
+    await telemetry.broadcast({"type": "registry_updated"})
+    error = await _reload_after_save(body.reload_if_active)
+    return {**saved, "saved": True, "server_engine": engine.get_state(), "reload_error": error}
 
 
 @router.get("/api/loras")
@@ -232,6 +326,8 @@ async def update_live_loras(body: LiveLoraUpdateRequest) -> dict[str, Any]:
     try:
         updated = await engine.apply_live_loras([a.model_dump(exclude_none=True) for a in body.adapters])
         return {"loaded_loras": updated}
+    except ConfigConflictError:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -248,19 +344,14 @@ async def attach_loras(body: AttachLorasRequest) -> dict[str, Any]:
             resolved.append(item)
         else:
             found = registry.get_lora(item.lora_id)
-            if found:
-                resolved.append(
-                    AttachedLora(
-                        lora_id=found.id,
-                        path=found.path,
-                        scale=item.scale,
-                        enabled=item.enabled,
-                    )
-                )
+            if not found or not Path(found.path).is_file():
+                raise HTTPException(status_code=404, detail=f"LoRA file not found: {item.lora_id}")
+            resolved.append(item.model_copy(update={"lora_id": found.id, "path": found.path}))
 
     cfg = entry.config.model_copy(deep=True)
     cfg.loras = resolved
     registry.update_model_config(entry.id, cfg)
+    await telemetry.broadcast({"type": "registry_updated"})
 
     if body.reload_if_active and engine.current_model_id == entry.id and engine.status == "ready":
         # If exact same files, live update; otherwise cleanly reload with new --lora list

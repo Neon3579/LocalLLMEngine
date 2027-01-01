@@ -36,7 +36,8 @@ OpenAI 호환 API, 자동/수동 모델 스위칭, Zero-Restart 런타임 LoRA �
   - `--lora` + `--lora-init-without-apply` + `POST /lora-adapters` 조합으로 Windows 경로 콜론(`:`) 이슈 회피 및 양자화(Ora 2.5bpw 등) 모델에 대한 F16 병합 없이 **무재시작 실시간 스케일 조절(0.0~2.0) 및 토글** 지원
 - **모델 대쉬보드 (`http://<ip>:<port>`)**
   - **모니터 & 로그 탭**: 실시간 Prefill/Decode 속도(tok/s), 진행 중 프리필 진행률, TTFT, 프롬프트 캐시 적중률, GPU VRAM/온도/전력, 활성 슬롯 상태, 이중 축 속도 차트, WebSocket 실시간 서버 로그 뷰어
-  - **모델 & LoRA 탭**: 모델 목록·VRAM 적합도 배지·원클릭 스위칭·최적화 모달·실시간 LoRA 슬라이더
+  - **모델 & LoRA 탭**: 모델 목록·VRAM 적합도 배지·원클릭 스위칭·실시간 LoRA 슬라이더
+  - **설정 (Config) 탭 & 상단 `⚙ JSON` 에디터 (Basalt 스타일)**: `ctx`, `kv`, `gpu` / `gpu_slot` (`-np`, `-ngl`, VRAM 여유 마진), 샘플링(`min_p`, penalties), 추론(`reasoning` 모드/budget), 모델 `alias`, 전역 엔진 기본값을 시각적 칩/폼 또는 실시간 구문 강조·Diff·검증을 지원하는 통합 `engine_config.json` 에디터에서 변경 및 즉시 재로드
   - **Hugging Face 허브 탭**: GGUF/LoRA 리포지토리 검색, 분할 샤드 자동 그룹핑, 16GB VRAM 적합도 표시, 이어받기 지원 고속 다운로드 및 완료 시 자동 등록
   - **테스트 & API 탭**: 내장 스트리밍 플레이그라운드 및 Python/cURL 연결 코드 스니펫
 
@@ -53,6 +54,25 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start-server.ps1
 ```
 
 실행 후 브라우저에서 `http://127.0.0.1:8000` 또는 `http://<로컬IP>:8000`으로 접속합니다.
+
+## 설정 저장 및 적용
+
+- **저장**을 누르면 `gateway/data/engine_config.json`에 기록됩니다. 실행 중인 모델의 컨텍스트 등은 **재로드** 후 바뀝니다. 모니터에는 현재 실행값이 표시되며, 새 설정을 적용할 때는 상단의 **재로드**를 누르면 됩니다. API 별칭은 저장 즉시 적용됩니다.
+- **전역 엔진 기본값**에서 설정한 자동 로드와 업데이트 옵션은 다음 서버 시작부터 적용됩니다. 시작 옵션은 실행 환경 변수, 저장된 전역 설정, `.env` 순으로 우선합니다. `-NoAutoLoad`로 이번 실행의 자동 로드를 끌 수 있습니다. 자동 설치는 시작 시 업데이트 확인도 켜져 있어야 실행됩니다.
+- **JSON 에디터**는 주석과 `ctx`, `kv`, `gpu_slot` 같은 단축 키를 허용합니다. 저장 파일에는 표준 JSON과 정식 키를 사용합니다. `models`를 생략하면 기존 모델별 설정을 유지하고, `"models": {}`를 명시하면 모델별 설정을 모두 초기화합니다.
+- 편집 중 다른 창에서 설정을 변경하면 덮어쓰기를 차단합니다. 필요한 변경을 복사한 뒤 **최신 설정 불러오기**를 선택하세요. 서버 실행 중 디스크의 설정 파일을 직접 편집했다면 서버를 다시 시작하세요.
+- `model`에 `기본모델@어댑터`를 지정하면 해당 요청에만 LoRA가 적용됩니다. 어댑터가 메모리에 없으면 최초 요청 시 모델이 다시 로드될 수 있습니다. 지속적으로 사용할 어댑터는 **모델 & LoRA**에서 연결하세요.
+
+설정 API에서는 `POST /api/config/read` 또는 `GET /api/models`가 반환한 `revision`을 저장 요청에 포함하면 이전 버전에 대한 쓰기를 HTTP 409로 차단합니다. `GET /api/status`의 `engine.active_config`와 `engine.reload_required`로 실행값과 적용 대기 여부를 확인할 수 있습니다. 저장 후 재로드에 실패한 경우 응답의 `reload_error`에 원인이 표시됩니다.
+
+## 테스트
+
+프로젝트 루트에서 다음 명령으로 게이트웨이 테스트와 대시보드 구문 검사를 실행합니다.
+
+```powershell
+uv run --project gateway python -m pytest gateway/tests -q
+node --check gateway/static/app.js
+```
 
 ## Directory Layout
 

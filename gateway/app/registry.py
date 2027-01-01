@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -10,7 +13,27 @@ from pydantic import BaseModel, Field
 from .config import DATA_DIR, ROOT_DIR, settings
 from .gguf_meta import GGUFMetadata, parse_split_shard, read_gguf_metadata
 
-CONFIG_STORE_PATH = DATA_DIR / "models_config.json"
+LEGACY_CONFIG_STORE_PATH = DATA_DIR / "models_config.json"
+ENGINE_CONFIG_PATH = DATA_DIR / "engine_config.json"
+
+
+class ConfigConflictError(RuntimeError):
+    """The live registry no longer matches the file on disk."""
+
+
+
+KvCacheType = Literal["f32", "f16", "bf16", "f8_e4m3", "q8_0", "q5_0", "q5_1", "q4_0", "q4_1", "iq4_nl"]
+SpecType = Literal[
+    "none",
+    "ngram-cache",
+    "ngram-mod",
+    "ngram-simple",
+    "draft-dflash",
+    "draft-dflash2",
+    "draft-simple",
+    "draft-eagle3",
+    "draft-mtp",
+]
 
 
 class AttachedLora(BaseModel):
@@ -20,47 +43,93 @@ class AttachedLora(BaseModel):
     enabled: bool = True
 
 
-class ModelLaunchConfig(BaseModel):
+class GlobalEngineDefaults(BaseModel):
+    default_model: str = ""
+    auto_load_default_model: bool = True
     ctx_size: int = Field(default=65536, ge=512, le=2097152)
+    cache_type_k: KvCacheType = "q8_0"
+    cache_type_v: KvCacheType = "q8_0"
+    flash_attn: Literal["on", "off", "auto"] = "on"
+    gpu: str = "auto"  # "auto" | "0" | "CUDA0" | "0,1" | "none"
+    main_gpu: int = Field(default=0, ge=0, le=16)
+    tensor_split: str = ""
+    ngl: str = "auto"
+    fit: Literal["on", "off"] = "on"
+    fit_target_mb: int = Field(default=1024, ge=0, le=16384)
+    parallel_slots: int = Field(default=2, ge=1, le=32)
+    kv_unified: bool = True
+    kv_unified_per_slot: int = Field(default=0, ge=0, le=2097152)
+    cont_batching: bool = True
+    cache_prompt: bool = True
+    cache_ram_mb: int = Field(default=8192, ge=-1, le=65536)
+    slot_prompt_similarity: float = Field(default=0.10, ge=0.0, le=1.0)
+    batch_size: int = Field(default=2048, ge=64, le=16384)
+    ubatch_size: int = Field(default=1024, ge=64, le=16384)
+    threads: int = Field(default=8, ge=1, le=128)
+    threads_batch: int = Field(default=0, ge=0, le=128)
+    repack: bool = True
+    op_offload: bool = True
+    spec_type: SpecType = "none"
+    reasoning: Literal["auto", "on", "off"] = "auto"
+    reasoning_effort: Literal["", "none", "low", "medium", "high"] = ""
+    reasoning_format: Literal["auto", "deepseek", "deepseek-legacy", "none"] = "auto"
+    reasoning_budget: int = Field(default=-1, ge=-1, le=262144)
+    temp: float = Field(default=1.0, ge=0.0, le=3.0)
+    top_p: float = Field(default=0.95, ge=0.0, le=1.0)
+    top_k: int = Field(default=64, ge=0, le=1000)
+    min_p: float = Field(default=0.05, ge=0.0, le=1.0)
+    repeat_penalty: float = Field(default=1.0, ge=0.5, le=2.5)
+    repeat_last_n: int = Field(default=64, ge=-1, le=8192)
+    presence_penalty: float = Field(default=0.0, ge=-2.0, le=2.0)
+    frequency_penalty: float = Field(default=0.0, ge=-2.0, le=2.0)
+    check_llama_update_on_start: bool = True
+    auto_update_llama_cpp: bool = False
+
+
+class ModelLaunchConfig(BaseModel):
+    alias: str = ""
+    ctx_size: int = Field(default=65536, ge=512, le=2097152)
+    gpu: str = "auto"  # "auto" | "0" | "CUDA0" | "0,1" | "none"
+    main_gpu: int = Field(default=0, ge=0, le=16)
+    tensor_split: str = ""
     ngl: str = "auto"  # "auto" | "all" | "999" | "0".."999"
     fit: Literal["on", "off"] = "on"
     fit_target_mb: int = Field(default=1024, ge=0, le=16384)
     flash_attn: Literal["on", "off", "auto"] = "on"
-    cache_type_k: Literal["f32", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", "q4_1", "iq4_nl"] = "q8_0"
-    cache_type_v: Literal["f32", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", "q4_1", "iq4_nl"] = "q8_0"
+    cache_type_k: KvCacheType = "q8_0"
+    cache_type_v: KvCacheType = "q8_0"
     batch_size: int = Field(default=2048, ge=64, le=16384)
     ubatch_size: int = Field(default=1024, ge=64, le=16384)
     parallel_slots: int = Field(default=2, ge=1, le=32)
     cont_batching: bool = True
     kv_unified: bool = True
+    kv_unified_per_slot: int = Field(default=0, ge=0, le=2097152)
     cache_prompt: bool = True
     cache_ram_mb: int = Field(default=8192, ge=-1, le=65536)
     slot_prompt_similarity: float = Field(default=0.10, ge=0.0, le=1.0)
     threads: int = Field(default=8, ge=1, le=128)
+    threads_batch: int = Field(default=0, ge=0, le=128)
     repack: bool = True
     op_offload: bool = True
     mlock: bool = False
     no_mmap: bool = False
     cpu_moe: bool = False
     n_cpu_moe: int = Field(default=0, ge=0, le=256)
-    spec_type: Literal[
-        "none",
-        "ngram-cache",
-        "ngram-mod",
-        "ngram-simple",
-        "draft-dflash",
-        "draft-dflash2",
-        "draft-simple",
-        "draft-eagle3",
-        "draft-mtp",
-    ] = "none"
+    spec_type: SpecType = "none"
     drafter_path: str = ""
     spec_draft_n_max: int = Field(default=4, ge=1, le=32)
+    reasoning: Literal["auto", "on", "off"] = "auto"
     reasoning_effort: Literal["", "none", "low", "medium", "high"] = ""
     reasoning_format: Literal["auto", "deepseek", "deepseek-legacy", "none"] = "auto"
+    reasoning_budget: int = Field(default=-1, ge=-1, le=262144)
     temp: float = Field(default=1.0, ge=0.0, le=3.0)
     top_p: float = Field(default=0.95, ge=0.0, le=1.0)
     top_k: int = Field(default=64, ge=0, le=1000)
+    min_p: float = Field(default=0.05, ge=0.0, le=1.0)
+    repeat_penalty: float = Field(default=1.0, ge=0.5, le=2.5)
+    repeat_last_n: int = Field(default=64, ge=-1, le=8192)
+    presence_penalty: float = Field(default=0.0, ge=-2.0, le=2.0)
+    frequency_penalty: float = Field(default=0.0, ge=-2.0, le=2.0)
     loras: list[AttachedLora] = Field(default_factory=list)
 
 
@@ -136,49 +205,94 @@ def parse_hermes_presets(presets_path: Optional[Path]) -> dict[str, dict[str, An
     return result
 
 
-def build_default_config_for_model(
-    model_id: str,
-    meta: GGUFMetadata,
-    size_bytes: int,
-    hermes_preset: Optional[dict[str, Any]] = None,
-) -> tuple[ModelLaunchConfig, Optional[bool]]:
-    """Construct hardware-optimized launch settings from global defaults + Hermes preset."""
-    cfg = ModelLaunchConfig(
+def env_global_defaults() -> GlobalEngineDefaults:
+    return GlobalEngineDefaults(
+        default_model=settings.default_model,
+        auto_load_default_model=settings.auto_load_default_model,
         ctx_size=settings.default_ctx_size,
-        fit=settings.default_fit if settings.default_fit in ("on", "off") else "on",
-        fit_target_mb=settings.default_fit_target_mb,
-        flash_attn=settings.default_flash_attn if settings.default_flash_attn in ("on", "off", "auto") else "on",
         cache_type_k=settings.default_cache_type_k,  # type: ignore[arg-type]
         cache_type_v=settings.default_cache_type_v,  # type: ignore[arg-type]
-        batch_size=settings.default_batch_size,
-        ubatch_size=settings.default_ubatch_size,
+        flash_attn=settings.default_flash_attn if settings.default_flash_attn in ("on", "off", "auto") else "on",
+        fit=settings.default_fit if settings.default_fit in ("on", "off") else "on",
+        fit_target_mb=settings.default_fit_target_mb,
         parallel_slots=settings.default_parallel_slots,
         kv_unified=settings.default_kv_unified,
         cache_ram_mb=settings.default_cache_ram_mb,
+        batch_size=settings.default_batch_size,
+        ubatch_size=settings.default_ubatch_size,
         threads=settings.default_threads,
         spec_type=settings.default_spec_type,  # type: ignore[arg-type]
         reasoning_effort=settings.default_reasoning_effort,  # type: ignore[arg-type]
         temp=settings.default_temp,
         top_p=settings.default_top_p,
         top_k=settings.default_top_k,
+        check_llama_update_on_start=settings.check_llama_update_on_start,
+        auto_update_llama_cpp=settings.auto_update_llama_cpp,
+    )
+
+
+def build_default_config_for_model(
+    model_id: str,
+    meta: GGUFMetadata,
+    size_bytes: int,
+    hermes_preset: Optional[dict[str, Any]] = None,
+    global_defaults: Optional[GlobalEngineDefaults] = None,
+) -> tuple[ModelLaunchConfig, Optional[bool]]:
+    """Construct hardware-optimized launch settings from global defaults + Hermes preset."""
+    gd = global_defaults or env_global_defaults()
+    cfg = ModelLaunchConfig(
+        ctx_size=gd.ctx_size,
+        gpu=gd.gpu,
+        main_gpu=gd.main_gpu,
+        tensor_split=gd.tensor_split,
+        ngl=gd.ngl,
+        fit=gd.fit,
+        fit_target_mb=gd.fit_target_mb,
+        flash_attn=gd.flash_attn,
+        cache_type_k=gd.cache_type_k,
+        cache_type_v=gd.cache_type_v,
+        batch_size=gd.batch_size,
+        ubatch_size=gd.ubatch_size,
+        parallel_slots=gd.parallel_slots,
+        cont_batching=gd.cont_batching,
+        kv_unified=gd.kv_unified,
+        kv_unified_per_slot=gd.kv_unified_per_slot,
+        cache_prompt=gd.cache_prompt,
+        cache_ram_mb=gd.cache_ram_mb,
+        slot_prompt_similarity=gd.slot_prompt_similarity,
+        threads=gd.threads,
+        threads_batch=gd.threads_batch,
+        repack=gd.repack,
+        op_offload=gd.op_offload,
+        spec_type=gd.spec_type,
+        reasoning=gd.reasoning,
+        reasoning_effort=gd.reasoning_effort,
+        reasoning_format=gd.reasoning_format,
+        reasoning_budget=gd.reasoning_budget,
+        temp=gd.temp,
+        top_p=gd.top_p,
+        top_k=gd.top_k,
+        min_p=gd.min_p,
+        repeat_penalty=gd.repeat_penalty,
+        repeat_last_n=gd.repeat_last_n,
+        presence_penalty=gd.presence_penalty,
+        frequency_penalty=gd.frequency_penalty,
     )
 
     spilled: Optional[bool] = None
     size_gb = size_bytes / (1024**3)
 
-    # Smart defaults based on size for 16GB VRAM RTX 5070 Ti
-    if size_gb >= 11.0:
-        # Tight fit / partial offload -> single slot maximizes KV headroom & prevents OOM
-        cfg.parallel_slots = 1
-        cfg.ngl = "auto"
-        cfg.fit = "on"
-    elif size_gb <= 5.0:
-        # Small model (e.g., 3B) -> full GPU offload, fast ubatch, 2-4 slots easy
-        cfg.ngl = "999"
-        cfg.ubatch_size = 2048
-        cfg.parallel_slots = 2
-    else:
-        cfg.ngl = "999"
+    # Smart defaults based on size for 16GB VRAM RTX 5070 Ti (only if global ngl is auto)
+    if gd.ngl == "auto":
+        if size_gb >= 11.0:
+            cfg.parallel_slots = min(cfg.parallel_slots, 1)
+            cfg.ngl = "auto"
+            cfg.fit = "on"
+        elif size_gb <= 5.0:
+            cfg.ngl = "999"
+            cfg.ubatch_size = max(cfg.ubatch_size, 2048)
+        else:
+            cfg.ngl = "999"
 
     if hermes_preset:
         if "ctx-size" in hermes_preset:
@@ -233,32 +347,89 @@ def build_default_config_for_model(
 
 
 class ModelRegistry:
-    """Scans Hermes Agent models, local ./models, and ./models/loras with persistent overrides."""
+    """Scans local ./models, Hermes models, and ./models/loras with Basalt-style unified engine_config.json."""
 
     def __init__(self) -> None:
         self.models: dict[str, ModelEntry] = {}
         self.loras: dict[str, LoraEntry] = {}
+        self.global_defaults: GlobalEngineDefaults = env_global_defaults()
         self._overrides: dict[str, dict[str, Any]] = {}
+        self._store_content: bytes | None = None
         self._hermes_presets: dict[str, dict[str, Any]] = {}
         self._meta_cache: dict[tuple[str, float, int], GGUFMetadata] = {}
-        self._load_overrides()
+        self._load_store()
         self.scan()
 
-    def _load_overrides(self) -> None:
-        if CONFIG_STORE_PATH.is_file():
+    def _load_store(self) -> None:
+        """Load unified engine_config.json (auto-migrating legacy models_config.json on first run)."""
+        if ENGINE_CONFIG_PATH.is_file():
             try:
-                raw = json.loads(CONFIG_STORE_PATH.read_text(encoding="utf-8"))
+                content = ENGINE_CONFIG_PATH.read_bytes()
+                raw = json.loads(content)
+                if not isinstance(raw, dict) or raw.get("version", 2) != 2:
+                    raise ValueError("Unsupported settings document")
+                defaults = raw.get("engine", {})
+                models = raw.get("models", {})
+                if not isinstance(defaults, dict) or not isinstance(models, dict):
+                    raise ValueError("The engine and models sections must be objects")
+                self.global_defaults = GlobalEngineDefaults.model_validate({**self.global_defaults.model_dump(), **defaults})
+                self._overrides = models
+                self._store_content = content
+            except (OSError, ValueError) as exc:
+                logging.getLogger(__name__).warning("Could not load %s: %s", ENGINE_CONFIG_PATH, exc)
+            # Never replace a damaged or unreadable file with stale legacy settings.
+            return
+
+        # Migrate legacy models_config.json transparently
+        if LEGACY_CONFIG_STORE_PATH.is_file():
+            try:
+                raw = json.loads(LEGACY_CONFIG_STORE_PATH.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
-                    self._overrides = raw
+                    self._save_store(self.global_defaults, raw)
             except (OSError, json.JSONDecodeError):
                 self._overrides = {}
 
-    def _save_overrides(self) -> None:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_STORE_PATH.write_text(
-            json.dumps(self._overrides, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+    def _save_store(self, defaults: GlobalEngineDefaults, overrides: dict[str, dict[str, Any]]) -> None:
+        """Publish settings in memory only after replacing the complete file on disk."""
+        directory = ENGINE_CONFIG_PATH.parent
+        directory.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 2,
+            "engine": defaults.model_dump(),
+            "models": overrides,
+        }
+        content = (json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        tmp = tempfile.NamedTemporaryFile(dir=directory, prefix=".engine_config-", delete=False)
+        temp_path = Path(tmp.name)
+        try:
+            with tmp:
+                tmp.write(content)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            current = ENGINE_CONFIG_PATH.read_bytes() if ENGINE_CONFIG_PATH.exists() else None
+            if current != self._store_content:
+                raise ConfigConflictError("engine_config.json 파일을 확인한 후 서버를 다시 시작하세요. 파일이 변경되었거나 읽을 수 없습니다.")
+            temp_path.replace(ENGINE_CONFIG_PATH)
+        finally:
+            temp_path.unlink(missing_ok=True)
+        self._store_content = content
+        self.global_defaults = defaults
+        self._overrides = overrides
+
+    @property
+    def startup_settings(self) -> GlobalEngineDefaults:
+        """Explicit process options (including -NoAutoLoad) win over saved defaults."""
+        keys = ("default_model", "auto_load_default_model", "check_llama_update_on_start", "auto_update_llama_cpp")
+        return self.global_defaults.model_copy(update={
+            key: getattr(settings, key) for key in keys if key.upper() in os.environ
+        })
+
+    def config_models(self) -> dict[str, dict[str, Any]]:
+        """Show effective settings for installed models and preserve offline overrides."""
+        models = {mid: m.config.model_dump() for mid, m in self.models.items()}
+        for mid, cfg in self._overrides.items():
+            models.setdefault(mid, cfg)
+        return models
 
     def _get_meta(self, path: Path, stat_mtime: float, stat_size: int) -> GGUFMetadata:
         key = (str(path), stat_mtime, stat_size)
@@ -271,7 +442,6 @@ class ModelRegistry:
         models: dict[str, ModelEntry] = {}
         loras: dict[str, LoraEntry] = {}
 
-        # Scan order: local models first (highest priority on ID collision), then Hermes, then extra dirs
         scan_dirs: list[tuple[Literal["local", "hermes", "extra"], Path]] = [
             ("local", settings.resolved_models_dir),
         ]
@@ -282,7 +452,6 @@ class ModelRegistry:
 
         loras_dir = settings.resolved_loras_dir.resolve()
 
-        # First scan dedicated loras directory
         if loras_dir.is_dir():
             for f in sorted(loras_dir.rglob("*.gguf")):
                 if not f.is_file():
@@ -301,12 +470,10 @@ class ModelRegistry:
                     lora_alpha=meta.lora_alpha,
                 )
 
-        # Scan model directories
         for source, directory in scan_dirs:
             if not directory.is_dir():
                 continue
 
-            # Gather all .gguf files (excluding dedicated loras dir when scanning ./models)
             files: list[Path] = []
             for f in sorted(directory.rglob("*.gguf")):
                 if not f.is_file():
@@ -316,8 +483,7 @@ class ModelRegistry:
                     continue
                 files.append(resolved)
 
-            # Group split GGUF shards so we only register shard 00001 with combined size
-            shard_totals: dict[str, tuple[int, int]] = {}  # base -> (total_bytes, count)
+            shard_totals: dict[str, tuple[int, int]] = {}
             for f in files:
                 sp = parse_split_shard(f.name)
                 if sp:
@@ -331,7 +497,7 @@ class ModelRegistry:
                 if sp:
                     base, idx, total = sp
                     if idx != 1:
-                        continue  # Skip non-first shards
+                        continue
                     model_id = base
                     total_bytes, shard_count = shard_totals.get(base, (f.stat().st_size, total))
                 else:
@@ -362,9 +528,10 @@ class ModelRegistry:
                     continue
 
                 preset = self._hermes_presets.get(model_id)
-                cfg, spilled = build_default_config_for_model(model_id, meta, total_bytes, preset)
+                cfg, spilled = build_default_config_for_model(
+                    model_id, meta, total_bytes, preset, global_defaults=self.global_defaults
+                )
 
-                # Apply persisted user overrides if any
                 if model_id in self._overrides:
                     try:
                         merged = cfg.model_dump()
@@ -407,12 +574,12 @@ class ModelRegistry:
     def get_model(self, model_id: str) -> Optional[ModelEntry]:
         if model_id in self.models:
             return self.models[model_id]
-        # Flexible lookup: case-insensitive, filename, or without .gguf
         needle = model_id.strip().lower()
         if needle.endswith(".gguf"):
             needle = needle[:-5]
         for mid, entry in self.models.items():
-            if mid.lower() == needle or entry.filename.lower() == needle:
+            alias = (entry.config.alias or "").strip().lower()
+            if mid.lower() == needle or (alias and alias == needle) or entry.filename.lower() == needle:
                 return entry
         return None
 
@@ -427,30 +594,99 @@ class ModelRegistry:
                 return entry
         return None
 
+    def update_global_defaults(
+        self,
+        new_defaults: GlobalEngineDefaults,
+        *,
+        apply_to_all_models: bool = False,
+    ) -> GlobalEngineDefaults:
+        overrides = self._overrides.copy()
+        if apply_to_all_models:
+            # Propagate core engine knobs to existing model overrides while preserving per-model alias/loras
+            shared_keys = (
+                "ctx_size",
+                "cache_type_k",
+                "cache_type_v",
+                "flash_attn",
+                "gpu",
+                "main_gpu",
+                "tensor_split",
+                "ngl",
+                "fit",
+                "fit_target_mb",
+                "parallel_slots",
+                "kv_unified",
+                "kv_unified_per_slot",
+                "cont_batching",
+                "cache_prompt",
+                "cache_ram_mb",
+                "slot_prompt_similarity",
+                "batch_size",
+                "ubatch_size",
+                "threads",
+                "threads_batch",
+                "repack",
+                "op_offload",
+                "spec_type",
+                "reasoning",
+                "reasoning_effort",
+                "reasoning_format",
+                "reasoning_budget",
+            )
+            gd_dict = new_defaults.model_dump()
+            for mid, entry in self.models.items():
+                cur = entry.config.model_dump()
+                for k in shared_keys:
+                    if k in gd_dict:
+                        cur[k] = gd_dict[k]
+                if entry.native_context and cur["ctx_size"] > entry.native_context:
+                    cur["ctx_size"] = entry.native_context
+                overrides[mid] = cur
+        self._save_store(new_defaults, overrides)
+        self.scan()
+        return self.global_defaults
+
     def update_model_config(self, model_id: str, new_config: ModelLaunchConfig) -> ModelEntry:
         entry = self.get_model(model_id)
         if not entry:
             raise KeyError(f"Model not found: {model_id}")
+        self._save_store(self.global_defaults, {**self._overrides, entry.id: new_config.model_dump()})
         entry.config = new_config
-        self._overrides[entry.id] = new_config.model_dump()
-        self._save_overrides()
         return entry
 
     def reset_model_config(self, model_id: str) -> ModelEntry:
         entry = self.get_model(model_id)
         if not entry:
             raise KeyError(f"Model not found: {model_id}")
-        self._overrides.pop(entry.id, None)
-        self._save_overrides()
+        overrides = self._overrides.copy()
+        overrides.pop(entry.id, None)
+        self._save_store(self.global_defaults, overrides)
         self.scan()
         return self.models[entry.id]
 
+    def replace_all_from_document(
+        self,
+        new_defaults: GlobalEngineDefaults,
+        new_model_overrides: dict[str, dict[str, Any]],
+    ) -> None:
+        # The editor displays inherited values too. A round trip must not pin
+        # those values as overrides when only global settings have changed.
+        overrides = {}
+        for mid, cfg in new_model_overrides.items():
+            if mid in self.models and cfg == self.models[mid].config.model_dump():
+                if mid in self._overrides:
+                    overrides[mid] = self._overrides[mid]
+            else:
+                overrides[mid] = cfg
+        self._save_store(new_defaults, overrides)
+        self.scan()
+
     def resolve_initial_model_id(self) -> Optional[str]:
-        if settings.default_model:
-            found = self.get_model(settings.default_model)
+        preferred = self.startup_settings.default_model.strip()
+        if preferred:
+            found = self.get_model(preferred)
             if found:
                 return found.id
-        # Prefer non-drafter Hermes default or smallest ready model
         for entry in self.models.values():
             if not entry.is_drafter:
                 return entry.id

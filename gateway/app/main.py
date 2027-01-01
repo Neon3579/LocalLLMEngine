@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import AsyncIterator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .api_dashboard import router as dashboard_router
@@ -15,16 +14,20 @@ from .config import GATEWAY_DIR, get_lan_ip, settings
 from .engine import engine
 from .hf_hub import hf_hub
 from .openai_proxy import close_proxy_client, router as openai_router
-from .registry import registry
+from .registry import ConfigConflictError, registry
 from .telemetry import telemetry
 from .updater import updater
 
 STATIC_DIR = GATEWAY_DIR / "static"
 
 
-async def _auto_boot_default_model() -> None:
+async def _auto_boot_default_model(after_update: asyncio.Task[None] | None = None) -> None:
     """Auto-load the initial Hermes model in the background so the dashboard responds immediately."""
+    if after_update:
+        await after_update
     await asyncio.sleep(0.25)
+    if engine.status != "stopped":
+        return
     initial_id = registry.resolve_initial_model_id()
     if not initial_id:
         telemetry.add_log("gateway", "No GGUF models discovered on startup. Download one in the Hugging Face tab.", level="warn")
@@ -35,12 +38,12 @@ async def _auto_boot_default_model() -> None:
         telemetry.add_log("gateway", f"Auto-load of '{initial_id}' failed: {exc}", level="error")
 
 
-async def _startup_update_check() -> None:
+async def _startup_update_check(auto_install: bool) -> None:
     """Run llama.cpp version check on startup (and auto-install if AUTO_UPDATE_LLAMA_CPP=true)."""
     await asyncio.sleep(0.1)
     try:
         res = await updater.check_for_update(trigger="startup")
-        if settings.auto_update_llama_cpp and res.get("update_available"):
+        if auto_install and res.get("update_available"):
             telemetry.add_log("updater", "AUTO_UPDATE_LLAMA_CPP=true — starting automatic update install...", level="info")
             await updater.install_update(engine)
     except Exception as exc:
@@ -50,6 +53,7 @@ async def _startup_update_check() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     lan_ip = get_lan_ip()
+    await engine.probe_devices()
     telemetry.start_background(engine)
     telemetry.add_log(
         "gateway",
@@ -62,21 +66,28 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         level="info",
     )
 
+    startup = registry.startup_settings
     update_task: asyncio.Task[None] | None = None
-    if settings.check_llama_update_on_start:
-        update_task = asyncio.create_task(_startup_update_check(), name="startup-llama-update-check")
+    if startup.check_llama_update_on_start:
+        update_task = asyncio.create_task(
+            _startup_update_check(startup.auto_update_llama_cpp), name="startup-llama-update-check"
+        )
+    else:
+        # Populate the installed build without contacting the release service.
+        await updater.detect_local_version()
 
     boot_task: asyncio.Task[None] | None = None
-    if settings.auto_load_default_model:
-        boot_task = asyncio.create_task(_auto_boot_default_model(), name="auto-boot-model")
+    if startup.auto_load_default_model:
+        before_load = update_task if startup.auto_update_llama_cpp else None
+        boot_task = asyncio.create_task(_auto_boot_default_model(before_load), name="auto-boot-model")
 
     try:
         yield
     finally:
-        if update_task and not update_task.done():
-            update_task.cancel()
-        if boot_task and not boot_task.done():
-            boot_task.cancel()
+        tasks = [t for t in (update_task, boot_task) if t is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await hf_hub.shutdown()
         await engine.unload_model()
         await close_proxy_client()
@@ -100,6 +111,12 @@ app.add_middleware(
 
 app.include_router(openai_router)
 app.include_router(dashboard_router)
+
+
+@app.exception_handler(ConfigConflictError)
+async def config_conflict(_request: Request, exc: ConfigConflictError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
 
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

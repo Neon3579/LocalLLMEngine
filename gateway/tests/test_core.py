@@ -4,12 +4,12 @@ import struct
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
-from app.engine import build_llama_args
+from app.config_store import strip_json_comments, validate_config_text
+from app.engine import _normalize_device_arg, build_llama_args
 from app.gguf_meta import infer_quantization_from_name, parse_split_shard, read_gguf_metadata
-from app.main import app
-from app.registry import AttachedLora, ModelEntry, ModelLaunchConfig, parse_hermes_presets, registry
+from app.main import app, lifespan
+from app.registry import AttachedLora, ModelEntry, ModelLaunchConfig, parse_hermes_presets
 from app.updater import _parse_version_text, select_best_windows_assets
 
 
@@ -100,19 +100,31 @@ def test_build_llama_args_optimization_and_lora(tmp_path: Path) -> None:
     lora_path.write_bytes(b"GGUF")
 
     cfg = ModelLaunchConfig(
+        alias="demo-alias",
         ctx_size=98304,
+        gpu="0",
+        main_gpu=1,
+        tensor_split="3,1",
         ngl="999",
         fit="on",
         fit_target_mb=1024,
         flash_attn="on",
         cache_type_k="q8_0",
-        cache_type_v="q8_0",
+        cache_type_v="q4_0",
         batch_size=2048,
         ubatch_size=1024,
-        parallel_slots=2,
+        parallel_slots=4,
         kv_unified=True,
+        kv_unified_per_slot=32768,
         cache_prompt=True,
         cache_ram_mb=8192,
+        threads_batch=12,
+        min_p=0.02,
+        repeat_penalty=1.05,
+        presence_penalty=0.2,
+        frequency_penalty=0.1,
+        reasoning="on",
+        reasoning_budget=2048,
         spec_type="ngram-cache",
         loras=[AttachedLora(lora_id="demo-lora", path=str(lora_path), scale=1.1, enabled=True)],
     )
@@ -128,6 +140,17 @@ def test_build_llama_args_optimization_and_lora(tmp_path: Path) -> None:
     args = build_llama_args(entry, cfg, cfg.loras)
     assert "-fa" in args and args[args.index("-fa") + 1] == "on"
     assert "-ctk" in args and args[args.index("-ctk") + 1] == "q8_0"
+    assert "-ctv" in args and args[args.index("-ctv") + 1] == "q4_0"
+    assert "--device" in args and args[args.index("--device") + 1] == "CUDA0"
+    assert "-mg" in args and args[args.index("-mg") + 1] == "1"
+    assert "-ts" in args and args[args.index("-ts") + 1] == "3,1"
+    assert "-np" in args and args[args.index("-np") + 1] == "4"
+    assert "--kv-unified-per-slot" in args and args[args.index("--kv-unified-per-slot") + 1] == "32768"
+    assert "-tb" in args and args[args.index("-tb") + 1] == "12"
+    assert "--min-p" in args and args[args.index("--min-p") + 1] == "0.02"
+    assert "--repeat-penalty" in args and args[args.index("--repeat-penalty") + 1] == "1.05"
+    assert "--reasoning" in args and args[args.index("--reasoning") + 1] == "on"
+    assert "--reasoning-budget" in args and args[args.index("--reasoning-budget") + 1] == "2048"
     assert "-kvu" in args
     assert "-cb" in args
     assert "--metrics" in args
@@ -136,6 +159,53 @@ def test_build_llama_args_optimization_and_lora(tmp_path: Path) -> None:
     assert "--lora" in args
     assert "--lora-init-without-apply" in args
     assert "--lora-scaled" not in args  # Avoids Windows ':' split bug
+
+
+def test_basalt_style_json_config_shorthands_and_validation() -> None:
+    assert _normalize_device_arg("0") == "CUDA0"
+    assert _normalize_device_arg("0,1") == "CUDA0,CUDA1"
+    assert _normalize_device_arg("none") == "none"
+    assert _normalize_device_arg("auto") == ""
+
+    jsonc = """
+    {
+      // Basalt-style comments & shorthand keys
+      "version": 2,
+      "engine": {
+        "ctx": 131072,
+        "kv": "q4_0",
+        "gpu": "0",
+        "gpu_slot": 4,
+        "vram_reserve_mib": 1536
+      },
+      "models": {
+        "DemoModel": {
+          "alias": "demo-fast",
+          "ctx": 65536,
+          "kv": "q8_0",
+          "gpu_slot": 2,
+          "min-p": 0.03
+        }
+      }
+    }
+    """
+    assert "//" not in strip_json_comments(jsonc)
+    res = validate_config_text(jsonc)
+    assert res["ok"] is True, res["problems"]
+    assert res["engine"].ctx_size == 131072
+    assert res["engine"].cache_type_k == "q4_0"
+    assert res["engine"].cache_type_v == "q4_0"
+    assert res["engine"].parallel_slots == 4
+    assert res["engine"].fit_target_mb == 1536
+    assert res["models"]["DemoModel"]["alias"] == "demo-fast"
+    assert res["models"]["DemoModel"]["ctx_size"] == 65536
+    assert res["models"]["DemoModel"]["parallel_slots"] == 2
+    assert res["models"]["DemoModel"]["min_p"] == pytest.approx(0.03)
+
+    bad = validate_config_text('{\n  "engine": {\n    "kv": "invalid_quant"\n  }\n}')
+    assert bad["ok"] is False
+    assert len(bad["problems"]) >= 1
+    assert bad["problems"][0]["line"] >= 1
 
 
 def test_updater_version_and_windows_cuda_asset_selection() -> None:
@@ -158,36 +228,37 @@ def test_updater_version_and_windows_cuda_asset_selection() -> None:
     assert cudart_a is not None and cudart_a.name == "cudart-llama-bin-win-cuda-13.5-x64.zip"
 
 
-def test_routes_and_registry_health() -> None:
-    models, _ = registry.scan()
+async def test_routes_and_registry_health(local_registry, client) -> None:
+    models, _ = local_registry.scan()
     assert isinstance(models, list)
 
-    # Test dashboard & OpenAI models routes without triggering model auto-load or network check
-    from app.config import settings
+    # Exercise the routes without automatic model loading or network checks.
+    local_registry.global_defaults.auto_load_default_model = False
+    local_registry.global_defaults.check_llama_update_on_start = False
+    async with lifespan(app):
+        r_root = await client.get("/")
+        assert r_root.status_code == 200
+        assert "LocalLLMEngine" in r_root.text
 
-    prev_load = settings.auto_load_default_model
-    prev_upd = settings.check_llama_update_on_start
-    settings.auto_load_default_model = False
-    settings.check_llama_update_on_start = False
-    try:
-        with TestClient(app) as client:
-            r_root = client.get("/")
-            assert r_root.status_code == 200
-            assert "LocalLLMEngine" in r_root.text
+        r_v1 = await client.get("/v1/models")
+        assert r_v1.status_code == 200
+        data = r_v1.json()
+        assert data["object"] == "list"
+        assert isinstance(data["data"], list)
 
-            r_v1 = client.get("/v1/models")
-            assert r_v1.status_code == 200
-            data = r_v1.json()
-            assert data["object"] == "list"
-            assert isinstance(data["data"], list)
+        r_status = await client.get("/api/status")
+        assert r_status.status_code == 200
+        st = r_status.json()
+        assert "engine" in st and "telemetry" in st and "server" in st and "updater" in st
 
-            r_status = client.get("/api/status")
-            assert r_status.status_code == 200
-            st = r_status.json()
-            assert "engine" in st and "telemetry" in st and "server" in st and "updater" in st
+        r_upd = await client.get("/api/updater/status")
+        assert r_upd.status_code == 200
 
-            r_upd = client.get("/api/updater/status")
-            assert r_upd.status_code == 200
-    finally:
-        settings.auto_load_default_model = prev_load
-        settings.check_llama_update_on_start = prev_upd
+        r_cfg = await client.post("/api/config/read")
+        assert r_cfg.status_code == 200
+        cfg_doc = r_cfg.json()
+        assert "text" in cfg_doc and "revision" in cfg_doc
+
+        r_chk = await client.post("/api/config/check", json={"text": cfg_doc["text"]})
+        assert r_chk.status_code == 200
+        assert r_chk.json()["ok"] is True

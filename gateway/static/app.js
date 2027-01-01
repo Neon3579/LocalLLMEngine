@@ -7,6 +7,8 @@
     engine: null,
     telemetry: null,
     updater: null,
+    devices: [],
+    globalDefaults: null,
     models: [],
     loras: [],
     logs: [],
@@ -19,6 +21,15 @@
     hfSelectedRepo: null,
     chatHistory: [],
     editingModelId: null,
+    settingsTarget: null,
+    registryRevision: null,
+    settingsRevision: null,
+    settingsDirty: false,
+    settingsSaving: false,
+    jcfg: {
+      baseText: "", draft: "", revision: "", ok: true, problems: [], mode: "edit",
+      checkTimer: 0, saving: false, conflict: false, error: "",
+    },
     ws: null,
     wsRetryMs: 1000,
   };
@@ -57,7 +68,9 @@
         const j = await res.json();
         detail = j.detail || j.error || detail;
       } catch {}
-      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      const error = new Error(typeof detail === "string" ? detail : detail.message || JSON.stringify(detail));
+      error.status = res.status;
+      throw error;
     }
     return res.json();
   }
@@ -217,7 +230,7 @@
         renderTelemetry();
       } else if (msg.type === "engine_state") {
         state.engine = msg.engine;
-        renderEngineHeader();
+        renderTelemetry();
         refreshModelsAndLoras();
       } else if (msg.type === "logs") {
         if (Array.isArray(msg.entries)) {
@@ -267,12 +280,12 @@
     };
     $("#status-badge").textContent = statusMap[eng.status] || eng.status;
 
-    const qSel = $("#quick-model-select");
-    if (eng.current_model_id && qSel.value !== eng.current_model_id && document.activeElement !== qSel) {
-      if (Array.from(qSel.options).some((o) => o.value === eng.current_model_id)) {
-        qSel.value = eng.current_model_id;
-      }
-    }
+    $("#eng-reload-required").hidden = !eng.reload_required;
+    const selected = $("#quick-model-select").value;
+    const quickLoad = $("#btn-quick-load");
+    quickLoad.textContent = selected === eng.current_model_id && eng.reload_required ? "재로드" : "전환";
+    quickLoad.disabled = !selected || ["loading", "switching"].includes(eng.status);
+    updateSettingsStatus();
 
     // Active LoRA strip in tabbar
     const strip = $("#active-lora-strip");
@@ -286,8 +299,8 @@
     }
 
     // Engine info card
-    $("#eng-model-name").textContent = eng.current_model_id || eng.target_model_id || "없음";
-    $("#eng-model-name").title = eng.current_model_id || "";
+    $("#eng-model-name").textContent = eng.target_model_id || eng.current_model_id || "없음";
+    $("#eng-model-name").title = eng.target_model_id || eng.current_model_id || "";
     $("#engine-uptime").textContent = eng.status === "ready" ? `UP ${fmtUptime(eng.uptime_s)}` : eng.status.toUpperCase();
     $("#eng-load-pid").textContent = eng.pid
       ? `${(eng.load_time_ms / 1000).toFixed(2)}s · PID ${eng.pid}`
@@ -310,7 +323,8 @@
     const live = t.live || {};
     const sum = t.summary || {};
     const gpu = t.gpu || {};
-    const hw = t.engine_hw || {};
+    const ready = state.engine?.status === "ready";
+    const hw = ready ? (t.engine_hw || {}) : {};
 
     const prefillDisplay = live.prefill_active && live.prefill_tps > 0
       ? live.prefill_tps
@@ -372,7 +386,7 @@
     $("#kpi-gpu-temp").textContent = `${Math.round(gpu.temp_c || 0)}°C`;
     $("#kpi-kv-ratio").textContent = `${fmtNum(hw.kv_cache_ratio, 1)}%`;
 
-    const ac = state.engine?.active_config;
+    const ac = ready && state.engine.active_config;
     if (ac) {
       $("#eng-layers").textContent = `FA:${ac.flash_attn} · KV:${ac.cache_type_k}/${ac.cache_type_v} · ${ac.quantization}`;
       $("#eng-vram-split").textContent = `${Number(ac.ctx_size || 0).toLocaleString()} ctx · ${ac.parallel_slots} slot${ac.kv_unified ? " (KVU)" : ""}`;
@@ -388,7 +402,7 @@
 
     // Slots
     const slotsEl = $("#slots-list");
-    const slots = t.slots || [];
+    const slots = ready ? (t.slots || []) : [];
     if (!slots.length) {
       slotsEl.innerHTML = `<div class="empty-inline">활성 슬롯 없음 (모델 로드 시 표시)</div>`;
     } else {
@@ -628,17 +642,27 @@
   }
 
   /* ===================== Models & LoRA Rendering ===================== */
+  let refreshSequence = 0;
   async function refreshModelsAndLoras() {
+    const seq = ++refreshSequence;
     try {
       const [mData, lData] = await Promise.all([api("/api/models"), api("/api/loras")]);
+      if (seq !== refreshSequence) return;
       state.models = mData.models || [];
       state.loras = lData.loras || [];
-      if (state.engine) state.engine.loaded_loras = lData.loaded_loras || [];
+      state.registryRevision = mData.revision;
+      state.globalDefaults = mData.global_defaults || state.globalDefaults;
+      if (state.engine) {
+        state.engine.loaded_loras = lData.loaded_loras || [];
+        state.engine.reload_required = mData.reload_required;
+      }
 
       $("#chip-model-count").textContent = String(state.models.length);
       populateModelSelects();
+      renderEngineHeader();
       renderModelsGrid();
       renderLoraPanels();
+      populateSettingsTargetSelect();
       updateApiSnippets();
     } catch (err) {
       toast(`모델 목록 조회 실패: ${err.message}`, "error");
@@ -655,11 +679,13 @@
         .filter((m) => !m.is_drafter)
         .map((m) => `<option value="${esc(m.id)}">${m.loaded ? "● " : ""}${esc(m.id)} (${m.size_gb} GB)</option>`)
         .join("");
-      if (currentId && state.models.some((m) => m.id === currentId)) {
-        sel.value = currentId;
-      } else if (prev && state.models.some((m) => m.id === prev)) {
+      const ids = Array.from(sel.options, (option) => option.value);
+      if (prev && prev !== sel.dataset.active && ids.includes(prev)) {
         sel.value = prev;
+      } else if (currentId && ids.includes(currentId)) {
+        sel.value = currentId;
       }
+      if (currentId || state.engine?.status === "stopped") sel.dataset.active = currentId;
     }
   }
 
@@ -673,7 +699,8 @@
     const grid = $("#models-grid");
     const q = ($("#model-filter").value || "").trim().toLowerCase();
     const list = state.models.filter((m) =>
-      !q || m.id.toLowerCase().includes(q) || m.quantization.toLowerCase().includes(q) || m.architecture.toLowerCase().includes(q)
+      !q || m.id.toLowerCase().includes(q) || m.config?.alias?.toLowerCase().includes(q) ||
+      m.quantization.toLowerCase().includes(q) || m.architecture.toLowerCase().includes(q)
     );
 
     if (!list.length) {
@@ -693,6 +720,8 @@
               ${m.loaded ? '<span class="badge badge-emerald">ACTIVE</span>' : m.loading ? '<span class="badge badge-amber">LOADING</span>' : ""}
             </div>
             <div class="model-badges">
+              ${cfg.alias ? `<span class="badge">별칭 ${esc(cfg.alias)}</span>` : ""}
+              ${m.loaded && state.engine?.reload_required ? '<span class="badge badge-amber">재로드 필요</span>' : ""}
               <span class="badge ${m.source === "hermes" ? "badge-sky" : "badge-violet"}">${m.source === "hermes" ? "Hermes" : "Local"}</span>
               <span class="badge">${esc(m.quantization)}</span>
               ${m.architecture ? `<span class="badge">${esc(m.architecture)}</span>` : ""}
@@ -703,13 +732,13 @@
             <div class="model-specs">
               <div><span>크기</span><strong>${m.size_gb} GB</strong></div>
               <div><span>Context</span><strong>${Number(cfg.ctx_size || 0).toLocaleString()}</strong></div>
-              <div><span>KV / FA</span><strong>${esc(cfg.cache_type_k)} / ${esc(cfg.flash_attn)}</strong></div>
-              <div><span>Batch / UBatch</span><strong>${cfg.batch_size} / ${cfg.ubatch_size}</strong></div>
-              <div><span>Slots / ngl</span><strong>${cfg.parallel_slots} / ${esc(cfg.ngl)}</strong></div>
-              <div><span>Speculative</span><strong>${esc(cfg.spec_type || "none")}</strong></div>
+              <div><span>KV / FA</span><strong>${esc(cfg.cache_type_k)}/${esc(cfg.cache_type_v)} · ${esc(cfg.flash_attn)}</strong></div>
+              <div><span>GPU / Slots</span><strong>${esc(cfg.gpu || "auto")} · ${cfg.parallel_slots} slot</strong></div>
+              <div><span>ngl / Fit</span><strong>${esc(cfg.ngl)} · ${esc(cfg.fit)}</strong></div>
+              <div><span>Reasoning</span><strong>${esc(cfg.reasoning || "auto")}${cfg.reasoning_effort ? `/${esc(cfg.reasoning_effort)}` : ""}</strong></div>
             </div>
             <div class="model-card-actions">
-              <button type="button" class="btn btn-outline btn-sm btn-open-cfg" data-id="${esc(m.id)}">최적화 &amp; LoRA 설정</button>
+              <button type="button" class="btn btn-outline btn-sm btn-open-cfg" data-id="${esc(m.id)}">설정 (ctx·kv·gpu)</button>
               <button type="button" class="btn ${m.loaded ? "btn-outline" : "btn-primary"} btn-sm btn-load-model" data-id="${esc(m.id)}" data-force="${m.loaded}" ${m.loading ? "disabled" : ""}>${loadLabel}</button>
             </div>
           </article>
@@ -721,7 +750,10 @@
       btn.addEventListener("click", () => loadModelById(btn.dataset.id, btn.dataset.force === "true"));
     });
     $$(".btn-open-cfg", grid).forEach((btn) => {
-      btn.addEventListener("click", () => openConfigDialog(btn.dataset.id));
+      btn.addEventListener("click", () => {
+        if (!changeSettingsTarget(btn.dataset.id)) return;
+        selectTab($("#tab-settings"));
+      });
     });
   }
 
@@ -762,9 +794,9 @@
               <span class="badge badge-violet mono live-lora-scale-val">${fmtNum(l.scale, 2)}</span>
             </div>
             <div class="lora-slider-row">
-              <span class="muted-xs mono">0.0</span>
-              <input type="range" class="live-lora-range" min="0" max="2" step="0.05" value="${l.scale}">
-              <span class="muted-xs mono">2.0</span>
+              <span class="muted-xs mono">${Math.min(0, l.scale)}</span>
+              <input type="range" class="live-lora-range" min="${Math.min(0, l.scale)}" max="${Math.max(2, l.scale)}" step="${Number.isInteger(l.scale * 20) ? 0.05 : "any"}" value="${l.scale}" aria-label="${esc(l.lora_id)} 스케일">
+              <span class="muted-xs mono">${Math.max(2, l.scale)}</span>
             </div>
           </div>
         `)
@@ -882,29 +914,49 @@
       if (el) el.checked = Boolean(cfg[cb]);
     }
 
-    const loraBox = $("#cfg-loras-list");
-    const attachedMap = new Map((cfg.loras || []).map((l) => [l.lora_id, l]));
-    if (!state.loras.length) {
-      loraBox.innerHTML = `<div class="muted-xs">설치된 LoRA 파일이 없습니다 (<code>models/loras/</code>).</div>`;
-    } else {
-      loraBox.innerHTML = state.loras
-        .map((l) => {
-          const att = attachedMap.get(l.id);
-          return `
-            <div class="cfg-lora-row" data-lora-id="${esc(l.id)}" data-lora-path="${esc(l.path)}">
-              <label class="toggle-inline">
-                <input type="checkbox" class="cfg-lora-check" ${att ? "checked" : ""}>
-                <span class="mono">${esc(l.id)} (${l.size_mb} MB)</span>
-              </label>
-              <label class="toggle-inline">
-                <span class="muted-xs">Scale</span>
-                <input type="number" class="cfg-lora-scale input-sm mono" style="width:74px" step="0.05" min="-4" max="4" value="${att ? att.scale : 1.0}">
-              </label>
-            </div>
-          `;
-        })
-        .join("");
+    renderAttachedLoras("cfg", cfg.loras);
+  }
+
+  function renderAttachedLoras(prefix, attached = []) {
+    const box = $(`#${prefix}-loras-list`);
+    const saved = new Map(attached.map((adapter) => [adapter.lora_id, adapter]));
+    const available = new Map(state.loras.map((adapter) => [adapter.id, adapter]));
+    // Include unavailable adapters so an unrelated form edit cannot detach them.
+    const ids = new Set([...saved.keys(), ...available.keys()]);
+    if (!ids.size) {
+      box.innerHTML = '<div class="muted-xs">설치된 LoRA 파일이 없습니다 (<code>models/loras/</code>).</div>';
+      return;
     }
+    box.innerHTML = [...ids].map((id) => {
+      const adapter = saved.get(id);
+      const file = available.get(id);
+      return `
+        <div class="cfg-lora-row" data-lora-id="${esc(id)}" data-lora-path="${esc(adapter?.path || file?.path)}">
+          <label class="toggle-inline">
+            <input type="checkbox" class="attach-lora" ${adapter ? "checked" : ""}>
+            <span class="mono">${esc(id)} (${file ? file.size_mb + " MB" : "목록에 없음"})</span>
+          </label>
+          <label class="toggle-inline">
+            <input type="checkbox" class="enable-lora" ${adapter?.enabled === false ? "" : "checked"}>
+            <span class="muted-xs">활성</span>
+          </label>
+          <label class="toggle-inline">
+            <span class="muted-xs">Scale</span>
+            <input type="number" class="scale-lora input-sm mono" style="width:74px" step="any" min="-4" max="4" value="${adapter?.scale ?? 1}">
+          </label>
+        </div>`;
+    }).join("");
+  }
+
+  function readAttachedLoras(prefix) {
+    return $$(`#${prefix}-loras-list .cfg-lora-row`)
+      .filter((row) => $(".attach-lora", row).checked)
+      .map((row) => ({
+        lora_id: row.dataset.loraId,
+        path: row.dataset.loraPath,
+        scale: Number($(".scale-lora", row).value || 1),
+        enabled: $(".enable-lora", row).checked,
+      }));
   }
 
   function readConfigForm() {
@@ -916,23 +968,14 @@
     const strFields = ["ngl", "fit", "flash_attn", "cache_type_k", "cache_type_v", "spec_type", "drafter_path", "reasoning_effort"];
     const boolFields = ["kv_unified", "cont_batching", "cache_prompt", "repack", "op_offload", "mlock", "cpu_moe"];
 
-    for (const f of intFields) base[f] = parseInt(form.elements[f].value, 10) || base[f];
-    for (const f of floatFields) base[f] = parseFloat(form.elements[f].value);
+    for (const f of [...intFields, ...floatFields]) {
+      const value = form.elements[f].valueAsNumber;
+      if (Number.isFinite(value)) base[f] = value;
+    }
     for (const f of strFields) base[f] = form.elements[f].value;
     for (const f of boolFields) base[f] = form.elements[f].checked;
 
-    const loras = [];
-    $$("#cfg-loras-list .cfg-lora-row").forEach((row) => {
-      if ($(".cfg-lora-check", row).checked) {
-        loras.push({
-          lora_id: row.dataset.loraId,
-          path: row.dataset.loraPath,
-          scale: parseFloat($(".cfg-lora-scale", row).value) || 1.0,
-          enabled: true,
-        });
-      }
-    });
-    base.loras = loras;
+    base.loras = readAttachedLoras("cfg");
     return base;
   }
 
@@ -1216,7 +1259,8 @@
 
   /* ===================== Playground & API Snippets ===================== */
   function updateApiSnippets() {
-    const baseUrl = state.server?.openai_base_url || `${location.origin}/v1`;
+    const baseUrl = state.server?.host === "0.0.0.0" && location.protocol === "http:"
+      ? state.server.openai_base_url : `${location.origin}/v1`;
     const modelId = state.engine?.current_model_id || state.models[0]?.id || "Muse-Glimmer-1.5-30B-Ora-2.5bpw";
     const apiKey = state.server?.auth_enabled ? "YOUR_API_KEY" : "not-needed";
 
@@ -1394,7 +1438,7 @@ for chunk in stream:
     if (!u || !pill) return;
 
     pill.dataset.state = u.status || "idle";
-    const localTag = u.local_build ? `b${u.local_build}` : "미설치";
+    const localTag = u.local_build ? `b${u.local_build}` : state.engine?.binary_path ? "버전 미확인" : "미설치";
     const latestTag = u.latest_tag || (u.latest_build ? `b${u.latest_build}` : "");
 
     if (u.status === "checking") {
@@ -1520,6 +1564,590 @@ for chunk in stream:
     });
   }
 
+  /* ===================== Dedicated Settings Tab (ctx · kv · gpu_slot · sampling) ===================== */
+  function updateDeviceHints() {
+    const dl = $("#gpu-device-list");
+    if (!dl) return;
+    const opts = [
+      `<option value="auto">자동 선택 (기본)</option>`,
+      ...(state.devices || []).map((d) => `<option value="${esc(d.id)}">${esc(d.id)}: ${esc(d.label)}</option>`),
+      `<option value="none">CPU 전용 (GPU 오프로드 끔)</option>`,
+    ];
+    dl.innerHTML = opts.join("");
+    if (state.devices && state.devices.length) {
+      $("#st-devices-hint").textContent = `감지된 장치: ${state.devices.map((d) => `${d.id} (${d.label})`).join(" · ")}`;
+    }
+  }
+
+  function populateSettingsTargetSelect() {
+    const sel = $("#settings-target-select");
+    const defSel = $("#st-default-model-select");
+    if (!sel) return;
+
+    if (state.settingsDirty) {
+      updateSettingsStatus();
+      return;
+    }
+    const currentActive = state.models.find((m) => m.loaded)?.id || state.models[0]?.id || "__global__";
+    if (!state.settingsTarget || (state.settingsTarget !== "__global__" && !state.models.some((m) => m.id === state.settingsTarget))) {
+      state.settingsTarget = currentActive;
+    }
+
+    const modelOpts = state.models
+      .map((m) => `<option value="${esc(m.id)}">${m.loaded ? "● " : ""}${esc(m.id)}${m.config?.alias ? ` [${esc(m.config.alias)}]` : ""}</option>`)
+      .join("");
+    sel.innerHTML =
+      `<optgroup label="개별 모델 설정">${modelOpts}</optgroup>` +
+      `<optgroup label="전역 설정"><option value="__global__">★ 전역 엔진 기본값 (Global Defaults)</option></optgroup>`;
+    sel.value = state.settingsTarget;
+
+    if (defSel) {
+      defSel.innerHTML = `<option value="">(자동 선택)</option>` + state.models
+        .filter((m) => !m.is_drafter)
+        .map((m) => `<option value="${esc(m.id)}">${esc(m.id)}</option>`)
+        .join("");
+      const preferred = state.globalDefaults?.default_model;
+      if (preferred && !Array.from(defSel.options).some((o) => o.value === preferred)) {
+        defSel.add(new Option(`${preferred} (저장된 값)`, preferred));
+      }
+    }
+
+    loadSettingsIntoForm();
+  }
+
+  function updateSettingsStatus() {
+    const stale = state.settingsDirty && state.registryRevision !== state.settingsRevision;
+    const pending = state.engine?.reload_required && state.settingsTarget === state.engine.current_model_id;
+    $("#st-edit-status").textContent = state.settingsSaving ? "저장 중…"
+      : stale ? "편집 중 서버 설정이 변경됐습니다. 입력한 값은 유지됩니다."
+      : state.settingsDirty ? "저장하지 않은 변경 사항이 있습니다."
+      : pending ? "저장된 설정을 적용하려면 모델을 재로드하세요." : "";
+    $("#btn-st-discard").hidden = !state.settingsDirty;
+    $("#btn-st-save").disabled = $("#btn-st-save-reload").disabled = state.settingsSaving || stale;
+    $("#settings-target-select").disabled = state.settingsSaving;
+    $("#settings-form").inert = state.settingsSaving;
+  }
+
+  function canDiscardSettings() {
+    return !state.settingsSaving && (!state.settingsDirty || confirm("저장하지 않은 설정 변경을 버리시겠습니까?"));
+  }
+
+  function changeSettingsTarget(target) {
+    if (target === state.settingsTarget) return true;
+    if (!canDiscardSettings()) return false;
+    state.settingsDirty = false;
+    state.settingsTarget = target;
+    populateSettingsTargetSelect();
+    return true;
+  }
+
+  function syncQuickChips() {
+    const form = $("#settings-form");
+    if (!form) return;
+    const ctxVal = String(form.elements.ctx_size?.value || "");
+    const slotsVal = String(form.elements.parallel_slots?.value || "");
+    const nglVal = String(form.elements.ngl?.value || "");
+    const kvK = form.elements.cache_type_k?.value;
+    const kvV = form.elements.cache_type_v?.value;
+
+    $$(".st-quick", form).forEach((btn) => {
+      const f = btn.dataset.field;
+      const cur = f === "ctx_size" ? ctxVal : f === "parallel_slots" ? slotsVal : nglVal;
+      btn.classList.toggle("active", cur === btn.dataset.val);
+    });
+    $$(".st-kv-quick", form).forEach((btn) => {
+      btn.classList.toggle("active", kvK === btn.dataset.val && kvV === btn.dataset.val);
+    });
+  }
+
+  function loadSettingsIntoForm() {
+    const form = $("#settings-form");
+    if (!form) return;
+    const isGlobal = state.settingsTarget === "__global__";
+    const m = isGlobal ? null : state.models.find((x) => x.id === state.settingsTarget);
+    const cfg = isGlobal ? (state.globalDefaults || {}) : (m?.config || {});
+    state.settingsRevision = state.registryRevision;
+    $("#st-apply-all-models").checked = false;
+
+    $$(".model-only-field", $("#panel-settings")).forEach((el) => { el.hidden = isGlobal; });
+    $$(".global-only-field", $("#panel-settings")).forEach((el) => { el.hidden = !isGlobal; });
+    $("#settings-preset-bar").hidden = isGlobal;
+    $$(".global-only-field :is(input,select)", form).forEach((el) => { el.disabled = !isGlobal; });
+    $$(".model-only-field :is(input,select)", form).forEach((el) => { el.disabled = isGlobal; });
+
+    if (isGlobal) {
+      $("#settings-target-sub").textContent = "새 모델과 기본 동작에 적용되는 전역 엔진 설정 (engine_config.json → engine)";
+      $("#st-native-ctx-hint").textContent = "전역 기본 컨텍스트 및 KV 캐시";
+      $("#st-card4-title").textContent = "전역 시작 동작 & 자동 업데이트";
+      $("#st-card4-sub").textContent = "서버 부팅 시 기본 모델 로드 및 llama.cpp 업데이트 체크";
+      $("#btn-st-reset").hidden = true;
+    } else if (m) {
+      $("#settings-target-sub").textContent = `${m.id} · ${m.size_gb} GB · ${m.architecture || "gguf"} · ${m.quantization}`;
+      $("#st-native-ctx-hint").textContent = `네이티브 최대 컨텍스트: ${m.native_context ? m.native_context.toLocaleString() : "미상"} tok`;
+      $("#st-card4-title").textContent = "별칭 · Speculative Decoding · 런타임 LoRA";
+      $("#st-card4-sub").textContent = "OpenAI API 별칭, 투기적 디코딩 및 연결된 LoRA 어댑터";
+      $("#btn-st-reset").hidden = false;
+    }
+
+    const valueFields = [
+      "alias", "ctx_size", "gpu", "main_gpu", "tensor_split", "ngl", "fit", "fit_target_mb",
+      "flash_attn", "cache_type_k", "cache_type_v", "parallel_slots", "kv_unified_per_slot",
+      "batch_size", "ubatch_size", "cache_ram_mb", "slot_prompt_similarity",
+      "threads", "threads_batch", "n_cpu_moe", "spec_type", "drafter_path", "spec_draft_n_max",
+      "reasoning", "reasoning_effort", "reasoning_format", "reasoning_budget",
+      "temp", "top_p", "top_k", "min_p", "repeat_penalty", "repeat_last_n",
+      "presence_penalty", "frequency_penalty", "default_model",
+    ];
+    for (const f of valueFields) {
+      const el = form.elements[f];
+      if (el && cfg[f] !== undefined && cfg[f] !== null) el.value = cfg[f];
+      else if (el && (f === "alias" || f === "tensor_split" || f === "drafter_path" || f === "reasoning_effort" || f === "default_model")) el.value = "";
+    }
+
+    const boolFields = [
+      "kv_unified", "cont_batching", "cache_prompt", "repack", "op_offload",
+      "mlock", "no_mmap", "cpu_moe",
+      "auto_load_default_model", "check_llama_update_on_start", "auto_update_llama_cpp",
+    ];
+    for (const cb of boolFields) {
+      const el = form.elements[cb];
+      if (el) el.checked = Boolean(cfg[cb]);
+    }
+
+    if (!isGlobal && m) {
+      renderAttachedLoras("st", cfg.loras);
+      $("#st-cli-preview").textContent = m.cli_preview || "";
+    }
+    ++previewSequence;
+    clearTimeout(previewTimer);
+    syncQuickChips();
+    updateSettingsStatus();
+  }
+
+  function readSettingsForm() {
+    const form = $("#settings-form");
+    const isGlobal = state.settingsTarget === "__global__";
+    const base = isGlobal
+      ? { ...(state.globalDefaults || {}) }
+      : { ...(state.models.find((x) => x.id === state.settingsTarget)?.config || {}) };
+
+    const intFields = [
+      "ctx_size", "main_gpu", "fit_target_mb", "parallel_slots", "kv_unified_per_slot",
+      "batch_size", "ubatch_size", "cache_ram_mb", "threads", "threads_batch",
+      "n_cpu_moe", "spec_draft_n_max", "reasoning_budget", "top_k", "repeat_last_n",
+    ];
+    const floatFields = [
+      "slot_prompt_similarity", "temp", "top_p", "min_p",
+      "repeat_penalty", "presence_penalty", "frequency_penalty",
+    ];
+    const strFields = [
+      "alias", "gpu", "tensor_split", "ngl", "fit", "flash_attn",
+      "cache_type_k", "cache_type_v", "spec_type", "drafter_path",
+      "reasoning", "reasoning_effort", "reasoning_format", "default_model",
+    ];
+    const boolFields = [
+      "kv_unified", "cont_batching", "cache_prompt", "repack", "op_offload",
+      "mlock", "no_mmap", "cpu_moe",
+      "auto_load_default_model", "check_llama_update_on_start", "auto_update_llama_cpp",
+    ];
+
+    for (const f of [...intFields, ...floatFields]) {
+      const el = form.elements[f];
+      if (el && !el.disabled && Number.isFinite(el.valueAsNumber)) base[f] = el.valueAsNumber;
+    }
+    for (const f of strFields) {
+      const el = form.elements[f];
+      if (el && !el.disabled) base[f] = el.value;
+    }
+    for (const f of boolFields) {
+      const el = form.elements[f];
+      if (el && !el.disabled) base[f] = el.checked;
+    }
+
+    if (!isGlobal) base.loras = readAttachedLoras("st");
+    return base;
+  }
+
+  let previewSequence = 0;
+  let previewTimer;
+  function settingsEdited() {
+    state.settingsDirty = true;
+    syncQuickChips();
+    updateSettingsStatus();
+    clearTimeout(previewTimer);
+    const seq = ++previewSequence;
+    const target = state.settingsTarget;
+    if (!target || target === "__global__") return;
+    previewTimer = setTimeout(async () => {
+      try {
+        const res = await api(`/api/models/${encodeURIComponent(target)}/preview-cmd`, {
+          method: "POST",
+          body: JSON.stringify(readSettingsForm()),
+        });
+        if (seq === previewSequence) $("#st-cli-preview").textContent = res.command || "";
+      } catch (err) {
+        if (seq === previewSequence) $("#st-cli-preview").textContent = `설정을 확인하세요. ${err.message}`;
+      }
+    }, 160);
+  }
+
+  function initSettingsTab() {
+    const form = $("#settings-form");
+    $("#settings-target-select").addEventListener("change", (e) => {
+      if (!changeSettingsTarget(e.target.value)) e.target.value = state.settingsTarget;
+    });
+    $("#btn-st-discard").addEventListener("click", async () => {
+      if (!canDiscardSettings()) return;
+      state.settingsDirty = false;
+      await refreshModelsAndLoras();
+    });
+
+    $("#btn-open-json-from-tab").addEventListener("click", openJsonConfigDialog);
+
+    form.addEventListener("input", settingsEdited);
+    form.addEventListener("submit", (e) => e.preventDefault());
+
+    $$(".st-quick", form).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const el = form.elements[btn.dataset.field];
+        if (el) {
+          el.value = btn.dataset.val;
+          settingsEdited();
+        }
+      });
+    });
+
+    $$(".st-kv-quick", form).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        form.elements.cache_type_k.value = btn.dataset.val;
+        form.elements.cache_type_v.value = btn.dataset.val;
+        settingsEdited();
+      });
+    });
+
+    $$(".st-preset").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!state.settingsTarget || state.settingsTarget === "__global__") return;
+        if (!canDiscardSettings()) return;
+        try {
+          await api(`/api/models/${encodeURIComponent(state.settingsTarget)}/preset/${btn.dataset.preset}`, { method: "POST" });
+          state.settingsDirty = false;
+          toast(`'${btn.dataset.preset}' 프리셋이 적용되었습니다.`, "success");
+          await refreshModelsAndLoras();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+    });
+
+    $("#btn-st-reset").addEventListener("click", async () => {
+      if (!state.settingsTarget || state.settingsTarget === "__global__") return;
+      if (!canDiscardSettings()) return;
+      try {
+        await api(`/api/models/${encodeURIComponent(state.settingsTarget)}/reset-config`, { method: "POST" });
+        state.settingsDirty = false;
+        toast("Hermes/하드웨어 기본값으로 복원되었습니다.", "info");
+        await refreshModelsAndLoras();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    async function saveSettings(andReload) {
+      const target = state.settingsTarget;
+      if (!target || state.settingsSaving) return;
+      if (!form.reportValidity()) return;
+      state.settingsSaving = true;
+      updateSettingsStatus();
+      const revision = state.settingsRevision;
+      try {
+        const payload = readSettingsForm();
+        if (target === "__global__") {
+          const applyAll = $("#st-apply-all-models").checked;
+          const res = await api("/api/config/global", {
+            method: "PUT",
+            body: JSON.stringify({ engine: payload, revision, apply_to_all_models: applyAll, reload_if_active: andReload }),
+          });
+          state.globalDefaults = res.engine;
+          if (res.reload_error) {
+            toast(`전역 설정은 저장했지만 모델 재로드에 실패했습니다. ${res.reload_error}`, "error");
+          } else {
+            toast(andReload && res.server_engine?.current_model_id ? "전역 설정 저장 및 활성 모델 재로드 완료!" : "전역 엔진 기본값이 저장되었습니다.", "success");
+          }
+        } else {
+          await api(`/api/models/${encodeURIComponent(target)}/config`, {
+            method: "PUT",
+            body: JSON.stringify({ config: payload, revision, reload_if_active: false }),
+          });
+          toast("모델 설정이 저장되었습니다.", "success");
+        }
+        state.settingsDirty = false;
+        await refreshModelsAndLoras();
+        if (andReload && target !== "__global__") await loadModelById(target, true);
+      } catch (err) {
+        toast(`설정 저장 실패: ${err.message}`, "error");
+        if (err.status === 409) await refreshModelsAndLoras();
+      } finally {
+        state.settingsSaving = false;
+        updateSettingsStatus();
+      }
+    }
+
+    $("#btn-st-save").addEventListener("click", () => saveSettings(false));
+    $("#btn-st-save-reload").addEventListener("click", () => saveSettings(true));
+  }
+
+  /* ===================== Basalt-Style Live JSON Config Editor ===================== */
+  function jsonHighlight(line) {
+    return line.replace(/("(?:[^"\\]|\\.)*"?)(\s*:)?|(\/\/.*)|(-?\d[\w.+-]*|\b(?:true|false|null)\b)|[^"/\d\-tfn]+|./g, (all, str, colon, note, word) => {
+      const cls = str ? (colon ? "jk" : "js") : note ? "jc" : word ? "jn" : "";
+      if (cls === "jk") return `<span class="jk">${esc(str)}</span>${esc(colon)}`;
+      return cls ? `<span class="${cls}">${esc(all)}</span>` : esc(all);
+    });
+  }
+
+  function computeLineDiff(oldText, newText) {
+    const a = oldText.split("\n"), b = newText.split("\n");
+    let head = 0, tail = 0;
+    while (head < a.length && head < b.length && a[head] === b[head]) head++;
+    while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+    const n = a.length - head - tail, m = b.length - head - tail;
+    // Guard memory for huge diffs
+    if (n * m > 250000) {
+      return [
+        ...a.slice(0, head).map((x) => [" ", x]),
+        ...a.slice(head, a.length - tail).map((x) => ["-", x]),
+        ...b.slice(head, b.length - tail).map((x) => ["+", x]),
+        ...b.slice(b.length - tail).map((x) => [" ", x]),
+      ];
+    }
+    const L = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        L[i][j] = a[head + i] === b[head + j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+      }
+    }
+    const out = b.slice(0, head).map((x) => [" ", x]);
+    for (let i = 0, j = 0; i < n || j < m; ) {
+      if (i < n && j < m && a[head + i] === b[head + j]) { out.push([" ", b[head + j]]); i++; j++; }
+      else if (i < n && (j >= m || L[i + 1][j] >= L[i][j + 1])) out.push(["-", a[head + i++]]);
+      else out.push(["+", b[head + j++]]);
+    }
+    out.push(...b.slice(b.length - tail).map((x) => [" ", x]));
+    return out;
+  }
+
+  function updateJsonGutter() {
+    const ta = $("#jcfg-textarea");
+    const count = (ta.value.match(/\n/g) || []).length + 1;
+    let nums = "";
+    for (let i = 1; i <= count; i++) nums += (i === 1 ? "" : "\n") + i;
+    $("#jcfg-gutter").textContent = nums;
+    $("#jcfg-gutter").scrollTop = ta.scrollTop;
+  }
+
+  function renderJsonDiff() {
+    const diffRows = computeLineDiff(state.jcfg.baseText, state.jcfg.draft);
+    const changed = diffRows.filter((r) => r[0] !== " ").length;
+    $("#jcfg-diff-badge").textContent = String(changed);
+
+    let lineNo = 0;
+    $("#jcfg-diff-pane").innerHTML = diffRows
+      .map(([op, text]) => {
+        if (op !== "-") lineNo++;
+        const cls = op === "+" ? "ad" : op === "-" ? "rm" : "";
+        const num = op === "-" ? "-" : `${lineNo} ${op === "+" ? "+" : " "}`;
+        return `<div class="jdiff-row ${cls}"><i>${num}</i><span>${jsonHighlight(text) || " "}</span></div>`;
+      })
+      .join("");
+  }
+
+  function updateJsonButtonsAndStatus() {
+    const dirty = state.jcfg.draft !== state.jcfg.baseText;
+    const dot = $("#jcfg-status-dot");
+    const msg = $("#jcfg-status-msg");
+
+    const { saving, conflict } = state.jcfg;
+    $("#btn-jcfg-revert").disabled = !dirty || saving;
+    $("#btn-jcfg-refresh").hidden = !conflict;
+    $("#btn-jcfg-close").disabled = saving;
+    $("#jcfg-textarea").readOnly = saving;
+    const canSave = dirty && state.jcfg.ok && !conflict && !saving;
+    $("#btn-jcfg-save").disabled = !canSave;
+    $("#btn-jcfg-save-reload").disabled = !canSave;
+
+    if (saving) {
+      dot.dataset.state = "checking";
+      msg.textContent = "설정을 저장하고 있습니다…";
+    } else if (state.jcfg.error) {
+      dot.dataset.state = "bad";
+      msg.textContent = state.jcfg.error;
+    } else if (conflict) {
+      dot.dataset.state = "bad";
+      msg.textContent = "편집 중 설정이 변경됐습니다. 필요한 내용을 복사한 뒤 최신 설정을 불러오세요.";
+    } else if (!dirty) {
+      dot.dataset.state = "clean";
+      msg.textContent = "저장된 상태 (변경 없음)";
+    } else if (!state.jcfg.ok && state.jcfg.problems.length) {
+      const p = state.jcfg.problems[0];
+      dot.dataset.state = "bad";
+      msg.textContent = `Line ${p.line}: ${p.message}` + (state.jcfg.problems.length > 1 ? ` (+${state.jcfg.problems.length - 1})` : "");
+    } else if (!state.jcfg.ok) {
+      dot.dataset.state = "checking";
+      msg.textContent = "설정 검증 중…";
+    } else {
+      dot.dataset.state = "ok";
+      msg.textContent = "유효한 설정 — 저장 가능합니다 (Ctrl+S)";
+    }
+  }
+
+  function scheduleJsonCheck() {
+    clearTimeout(state.jcfg.checkTimer);
+    state.jcfg.error = "";
+    state.jcfg.ok = state.jcfg.draft === state.jcfg.baseText;
+    state.jcfg.problems = [];
+    updateJsonButtonsAndStatus();
+    if (state.jcfg.ok || state.jcfg.conflict) return;
+    state.jcfg.checkTimer = setTimeout(async () => {
+      const { draft: sent, revision } = state.jcfg;
+      try {
+        const res = await api("/api/config/check", { method: "POST", body: JSON.stringify({ text: sent }) });
+        if (sent !== state.jcfg.draft || revision !== state.jcfg.revision) return;
+        state.jcfg.conflict = revision !== res.revision;
+        state.jcfg.ok = Boolean(res.ok);
+        state.jcfg.problems = res.problems || [];
+      } catch (err) {
+        if (sent !== state.jcfg.draft || revision !== state.jcfg.revision) return;
+        state.jcfg.ok = false;
+        state.jcfg.problems = [{ line: 1, message: err.message }];
+      }
+      updateJsonButtonsAndStatus();
+    }, 240);
+  }
+
+  async function openJsonConfigDialog() {
+    const dlg = $("#json-config-dialog");
+    try {
+      clearTimeout(state.jcfg.checkTimer);
+      const data = await api("/api/config/read", { method: "POST" });
+      state.jcfg.conflict = false;
+      state.jcfg.error = "";
+      state.jcfg.baseText = data.text || "";
+      state.jcfg.draft = data.text || "";
+      state.jcfg.revision = data.revision || "";
+      state.jcfg.ok = true;
+      state.jcfg.problems = [];
+      $("#jcfg-file-path").textContent = `${data.file} · 단축키 지원: ctx, kv, gpu_slot, vram_reserve_mib, // 주석`;
+      $("#jcfg-textarea").value = state.jcfg.draft;
+      setJsonEditorMode("edit");
+      updateJsonGutter();
+      renderJsonDiff();
+      updateJsonButtonsAndStatus();
+      if (!dlg.open) dlg.showModal();
+    } catch (err) {
+      toast(`설정 파일 읽기 실패: ${err.message}`, "error");
+    }
+  }
+
+  function setJsonEditorMode(mode) {
+    state.jcfg.mode = mode;
+    $("#btn-jcfg-mode-edit").classList.toggle("active", mode === "edit");
+    $("#btn-jcfg-mode-diff").classList.toggle("active", mode === "diff");
+    $("#jcfg-edit-pane").hidden = mode !== "edit";
+    $("#jcfg-diff-pane").hidden = mode !== "diff";
+    if (mode === "diff") renderJsonDiff();
+  }
+
+  function initJsonConfigDialog() {
+    const dlg = $("#json-config-dialog");
+    const ta = $("#jcfg-textarea");
+    $("#btn-json-config").addEventListener("click", openJsonConfigDialog);
+    function mayDiscard() {
+      return !state.jcfg.saving && (state.jcfg.draft === state.jcfg.baseText || confirm("저장하지 않은 JSON 변경을 버리시겠습니까?"));
+    }
+    $("#btn-jcfg-close").addEventListener("click", () => {
+      if (mayDiscard()) dlg.close();
+    });
+    dlg.addEventListener("cancel", (e) => { if (!mayDiscard()) e.preventDefault(); });
+    dlg.addEventListener("close", () => clearTimeout(state.jcfg.checkTimer));
+    $("#btn-jcfg-refresh").addEventListener("click", () => {
+      if (mayDiscard()) openJsonConfigDialog();
+    });
+    window.addEventListener("beforeunload", (e) => {
+      if (state.settingsDirty || (dlg.open && state.jcfg.draft !== state.jcfg.baseText)) {
+        e.preventDefault();
+        e.returnValue = true;
+      }
+    });
+    $("#btn-jcfg-mode-edit").addEventListener("click", () => setJsonEditorMode("edit"));
+    $("#btn-jcfg-mode-diff").addEventListener("click", () => setJsonEditorMode("diff"));
+
+    ta.addEventListener("scroll", () => { $("#jcfg-gutter").scrollTop = ta.scrollTop; });
+    ta.addEventListener("input", () => {
+      state.jcfg.draft = ta.value;
+      updateJsonGutter();
+      renderJsonDiff();
+      scheduleJsonCheck();
+    });
+    ta.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (!$("#btn-jcfg-save").disabled) saveJsonConfig(false);
+      } else if (e.key === "Tab" && !e.shiftKey && !ta.readOnly) {
+        e.preventDefault();
+        const s = ta.selectionStart, end = ta.selectionEnd;
+        ta.value = ta.value.slice(0, s) + "  " + ta.value.slice(end);
+        ta.setSelectionRange(s + 2, s + 2);
+        ta.dispatchEvent(new Event("input"));
+      }
+    });
+
+    $("#btn-jcfg-revert").addEventListener("click", () => {
+      clearTimeout(state.jcfg.checkTimer);
+      state.jcfg.error = "";
+      state.jcfg.draft = state.jcfg.baseText;
+      ta.value = state.jcfg.draft;
+      state.jcfg.ok = true;
+      state.jcfg.problems = [];
+      updateJsonGutter();
+      renderJsonDiff();
+      updateJsonButtonsAndStatus();
+    });
+
+    async function saveJsonConfig(andReload) {
+      if (state.jcfg.saving || !state.jcfg.ok || state.jcfg.conflict) return;
+      state.jcfg.saving = true;
+      updateJsonButtonsAndStatus();
+      try {
+        const res = await api("/api/config/save", {
+          method: "POST",
+          body: JSON.stringify({ text: state.jcfg.draft, revision: state.jcfg.revision, reload_if_active: andReload }),
+        });
+        state.jcfg.baseText = res.text;
+        state.jcfg.draft = res.text;
+        state.jcfg.revision = res.revision;
+        state.jcfg.error = res.reload_error ? `저장 완료 · 모델 재로드 실패 · ${res.reload_error}` : "";
+        state.jcfg.ok = true;
+        state.jcfg.problems = [];
+        ta.value = res.text;
+        updateJsonGutter();
+        renderJsonDiff();
+        updateJsonButtonsAndStatus();
+
+        await refreshModelsAndLoras();
+      } catch (err) {
+        state.jcfg.conflict = err.status === 409;
+        state.jcfg.error = `저장 실패 · ${err.message}`;
+      } finally {
+        state.jcfg.saving = false;
+        updateJsonButtonsAndStatus();
+      }
+    }
+
+    $("#btn-jcfg-save").addEventListener("click", () => saveJsonConfig(false));
+    $("#btn-jcfg-save-reload").addEventListener("click", () => saveJsonConfig(true));
+  }
+
   /* ===================== Boot ===================== */
   async function init() {
     initTheme();
@@ -1527,11 +2155,17 @@ for chunk in stream:
     initDialogFallback();
     initLogControls();
     initConfigDialog();
+    initSettingsTab();
+    initJsonConfigDialog();
     initUpdaterDialog();
     initHFControls();
     initPlayground();
 
-    $("#btn-quick-load").addEventListener("click", () => loadModelById($("#quick-model-select").value, false));
+    $("#quick-model-select").addEventListener("change", renderEngineHeader);
+    $("#btn-quick-load").addEventListener("click", () => {
+      const id = $("#quick-model-select").value;
+      loadModelById(id, id === state.engine?.current_model_id && state.engine?.reload_required);
+    });
     $("#btn-quick-unload").addEventListener("click", async () => {
       await api("/api/models/unload", { method: "POST" });
       toast("모델이 언로드되어 VRAM이 해제되었습니다.", "info");
@@ -1564,9 +2198,12 @@ for chunk in stream:
       state.engine = st.engine;
       state.telemetry = st.telemetry;
       state.updater = st.updater || null;
+      state.devices = st.devices || [];
+      state.globalDefaults = st.global_defaults || null;
       if (st.server?.models_dir) {
         $("#model-dirs-info").textContent = `로컬 모델 경로: ${st.server.models_dir}`;
       }
+      updateDeviceHints();
       renderTelemetry();
       renderUpdater();
     } catch {}

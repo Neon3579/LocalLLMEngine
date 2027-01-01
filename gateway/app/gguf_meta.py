@@ -166,6 +166,7 @@ _WANTED_EXACT = {
     "general.type",
     "adapter.type",
     "adapter.lora.alpha",
+    "adapter.lora_alpha",
 }
 
 
@@ -211,6 +212,8 @@ def read_gguf_metadata(path: Path) -> GGUFMetadata:
             meta.adapter_type = str(kv.get("adapter.type", "") or "")
             if "adapter.lora.alpha" in kv:
                 meta.lora_alpha = float(kv["adapter.lora.alpha"])
+            elif "adapter.lora_alpha" in kv:
+                meta.lora_alpha = float(kv["adapter.lora_alpha"])
 
             if meta.general_type == "adapter" or meta.adapter_type == "lora":
                 meta.is_lora = True
