@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <title>LocalLLMEngine · llama.cpp Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Persistent Top Command & Telemetry Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot" id="status-dot" data-status="stopped" aria-hidden="true"></span>
+          <div class="brand-text">
+            <h1>LocalLLMEngine</h1>
+            <span class="brand-sub" id="status-badge">INITIALIZING</span>
+          </div>
+        </div>
+
+        <div class="quick-switch">
+          <label for="quick-model-select" class="sr-only">활성 모델 빠른 전환</label>
+          <select id="quick-model-select" class="select-compact" title="모델 즉시 전환"></select>
+          <button type="button" id="btn-quick-load" class="btn btn-primary btn-sm">전환</button>
+          <button type="button" id="btn-quick-unload" class="btn btn-ghost btn-sm" title="VRAM 해제">언로드</button>
+        </div>
+      </div>
+
+      <div class="topbar-metrics" aria-label="실시간 핵심 지표">
+        <div class="pill-metric">
+          <span class="pill-label">PREFILL</span>
+          <strong class="pill-val mono accent-sky" id="top-prefill">0.0</strong>
+          <span class="pill-unit">tok/s</span>
+        </div>
+        <div class="pill-metric">
+          <span class="pill-label">DECODE</span>
+          <strong class="pill-val mono accent-emerald" id="top-decode">0.0</strong>
+          <span class="pill-unit">tok/s</span>
+        </div>
+        <div class="pill-metric">
+          <span class="pill-label">VRAM</span>
+          <strong class="pill-val mono accent-amber" id="top-vram">0.0 / 16.0</strong>
+          <span class="pill-unit">GB</span>
+        </div>
+        <div class="pill-metric hide-sm">
+          <span class="pill-label">GPU</span>
+          <strong class="pill-val mono" id="top-gpu-util">0%</strong>
+          <span class="pill-unit mono" id="top-gpu-temp">--°C</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button type="button" id="btn-updater" class="btn btn-outline btn-sm mono updater-pill" data-state="idle" title="llama.cpp 버전 및 자동 업데이트 상태">
+          <span id="updater-label">llama.cpp</span>
+        </button>
+        <button type="button" id="btn-copy-endpoint" class="btn btn-outline btn-sm mono" title="OpenAI API Base URL 복사">
+          <span id="endpoint-label">http://127.0.0.1:8000/v1</span>
+        </button>
+        <span class="ws-indicator" id="ws-status" data-connected="false" title="실시간 WebSocket 연결 상태">WS</span>
+        <button type="button" id="btn-theme-toggle" class="btn btn-ghost btn-icon" aria-label="테마 전환" title="라이트/다크 테마 전환">
+          <span id="theme-icon" aria-hidden="true">☀</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Tab Navigation (Modern Web Guidance accessible tabs) -->
+    <nav class="tabbar-wrap" aria-label="대쉬보드 섹션">
+      <div class="tablist" role="tablist" aria-label="LocalLLMEngine 워크스페이스">
+        <button type="button" role="tab" id="tab-monitor" aria-selected="true" tabindex="0" data-panel="panel-monitor">
+          모니터 &amp; 로그
+          <span class="tab-chip" id="chip-active-reqs" hidden>0</span>
+        </button>
+        <button type="button" role="tab" id="tab-models" aria-selected="false" tabindex="-1" data-panel="panel-models">
+          모델 &amp; LoRA
+          <span class="tab-chip" id="chip-model-count">0</span>
+        </button>
+        <button type="button" role="tab" id="tab-hf" aria-selected="false" tabindex="-1" data-panel="panel-hf">
+          Hugging Face 허브
+          <span class="tab-chip accent-sky-bg" id="chip-dl-count" hidden>0</span>
+        </button>
+        <button type="button" role="tab" id="tab-playground" aria-selected="false" tabindex="-1" data-panel="panel-playground">
+          테스트 &amp; API
+        </button>
+      </div>
+
+      <div class="active-lora-strip" id="active-lora-strip" aria-live="polite"></div>
+    </nav>
+
+    <!-- Tab Panels (no padding/border/margin on [role="tabpanel"] itself for hidden="until-found") -->
+    <main class="main-panels">
+      <!-- ==================== TAB 1: MONITOR & LOGS ==================== -->
+      <section role="tabpanel" id="panel-monitor" aria-labelledby="tab-monitor">
+        <div class="panel-inner">
+          <!-- KPI Row -->
+          <div class="kpi-grid">
+            <article class="kpi-card kpi-prefill">
+              <div class="kpi-head">
+                <span class="kpi-title">프리필 속도 (Prefill)</span>
+                <span class="badge badge-sky" id="kpi-prefill-state">IDLE</span>
+              </div>
+              <div class="kpi-value-row">
+                <span class="kpi-value mono" id="kpi-prefill-val">0.0</span>
+                <span class="kpi-unit">tok/s</span>
+              </div>
+              <div class="kpi-progress-wrap" id="prefill-progress-wrap" hidden>
+                <progress id="prefill-progress" max="100" value="0"></progress>
+                <span class="mono muted-xs" id="prefill-progress-label">0 tok (0%)</span>
+              </div>
+              <div class="kpi-sub mono">
+                <span>평균 <b id="kpi-prefill-avg">0.0</b></span>
+                <span>최고 <b id="kpi-prefill-peak">0.0</b></span>
+              </div>
+            </article>
+
+            <article class="kpi-card kpi-decode">
+              <div class="kpi-head">
+                <span class="kpi-title">디코딩 속도 (Decode)</span>
+                <span class="badge badge-emerald" id="kpi-decode-state">IDLE</span>
+              </div>
+              <div class="kpi-value-row">
+                <span class="kpi-value mono" id="kpi-decode-val">0.0</span>
+                <span class="kpi-unit">tok/s</span>
+              </div>
+              <div class="kpi-sub mono">
+                <span>평균 <b id="kpi-decode-avg">0.0</b></span>
+                <span>최고 <b id="kpi-decode-peak">0.0</b></span>
+              </div>
+            </article>
+
+            <article class="kpi-card">
+              <div class="kpi-head">
+                <span class="kpi-title">TTFT &amp; 프리픽스 캐시</span>
+                <span class="badge badge-neutral" id="kpi-req-count">0 reqs</span>
+              </div>
+              <div class="kpi-value-row">
+                <span class="kpi-value mono" id="kpi-ttft-val">0</span>
+                <span class="kpi-unit">ms</span>
+              </div>
+              <div class="kpi-sub mono">
+                <span>캐시 적중 <b id="kpi-cache-hit">0%</b></span>
+                <span>생성 <b id="kpi-total-gen">0</b> tok</span>
+              </div>
+            </article>
+
+            <article class="kpi-card">
+              <div class="kpi-head">
+                <span class="kpi-title" id="kpi-gpu-name">NVIDIA GPU VRAM</span>
+                <span class="badge badge-amber" id="kpi-gpu-power">0W</span>
+              </div>
+              <div class="kpi-value-row">
+                <span class="kpi-value mono" id="kpi-vram-val">0.0</span>
+                <span class="kpi-unit" id="kpi-vram-total">/ 16.0 GB</span>
+              </div>
+              <progress id="vram-progress" class="progress-amber" max="100" value="0"></progress>
+              <div class="kpi-sub mono">
+                <span>GPU <b id="kpi-gpu-util">0%</b> · <b id="kpi-gpu-temp">0°C</b></span>
+                <span>KV <b id="kpi-kv-ratio">0%</b></span>
+              </div>
+            </article>
+          </div>
+
+          <!-- Chart + Active Slots & Engine Hardware Info -->
+          <div class="monitor-grid">
+            <section class="card chart-card">
+              <div class="card-header">
+                <div>
+                  <h2>실시간 프리필 &amp; 디코딩 속도 추이</h2>
+                  <p class="muted-xs">요청별 Prompt Processing (tok/s) 및 Token Generation (tok/s) 텔레메트리</p>
+                </div>
+                <div class="chart-legend">
+                  <span class="legend-item"><i class="dot dot-sky"></i>Prefill (tok/s)</span>
+                  <span class="legend-item"><i class="dot dot-emerald"></i>Decode (tok/s)</span>
+                </div>
+              </div>
+              <div class="chart-box">
+                <canvas id="speed-chart" width="840" height="230"></canvas>
+              </div>
+            </section>
+
+            <section class="card slots-card">
+              <div class="card-header">
+                <div>
+                  <h2>엔진 상태 &amp; 슬롯</h2>
+                  <p class="muted-xs" id="engine-meta-sub">활성 모델 대기 중</p>
+                </div>
+                <span class="mono muted-xs" id="engine-uptime">0s</span>
+              </div>
+              <dl class="meta-kv mono">
+                <div><dt>모델</dt><dd id="eng-model-name">-</dd></div>
+                <div><dt>최적화 구성</dt><dd id="eng-layers">-</dd></div>
+                <div><dt>컨텍스트 / 슬롯</dt><dd id="eng-vram-split">-</dd></div>
+                <div><dt>로드 시간 / PID</dt><dd id="eng-load-pid">-</dd></div>
+                <div><dt>적용 LoRA</dt><dd id="eng-loras-summary">없음</dd></div>
+              </dl>
+              <div class="slots-list" id="slots-list">
+                <div class="empty-inline">활성 슬롯 정보 대기 중</div>
+              </div>
+            </section>
+          </div>
+
+          <!-- Recent Request Benchmark Table -->
+          <section class="card">
+            <div class="card-header">
+              <h2>최근 추론 요청 성능 기록</h2>
+              <span class="muted-xs mono" id="total-tokens-summary">Prompt 0 · Cached 0 · Generated 0</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table mono">
+                <thead>
+                  <tr>
+                    <th>시각</th>
+                    <th>모델</th>
+                    <th>엔드포인트</th>
+                    <th class="num">입력 tok</th>
+                    <th class="num">캐시 tok</th>
+                    <th class="num">생성 tok</th>
+                    <th class="num">Prefill tok/s</th>
+                    <th class="num">Decode tok/s</th>
+                    <th class="num">TTFT</th>
+                    <th class="num">총 시간</th>
+                  </tr>
+                </thead>
+                <tbody id="recent-requests-body">
+                  <tr><td colspan="10" class="empty-cell">아직 기록된 추론 요청이 없습니다. API 호출 또는 테스트 탭에서 프롬프트를 실행해보세요.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- Real-Time Server Logs -->
+          <section class="card logs-card">
+            <div class="card-header logs-header">
+              <div class="logs-title-group">
+                <h2>실시간 서버 로그</h2>
+                <div class="log-filters" role="group" aria-label="로그 소스 필터">
+                  <button type="button" class="chip-btn active" data-log-filter="all">전체</button>
+                  <button type="button" class="chip-btn" data-log-filter="llama">llama-server</button>
+                  <button type="button" class="chip-btn" data-log-filter="gateway">Gateway</button>
+                  <button type="button" class="chip-btn" data-log-filter="updater">Updater</button>
+                  <button type="button" class="chip-btn" data-log-filter="hf">HF Hub</button>
+                  <button type="button" class="chip-btn" data-log-filter="timing">속도/타이밍</button>
+                  <button type="button" class="chip-btn" data-log-filter="error">경고/에러</button>
+                </div>
+              </div>
+              <div class="logs-actions">
+                <input type="search" id="log-search" class="input-sm" placeholder="로그 필터 검색..." aria-label="로그 텍스트 검색">
+                <label class="toggle-inline">
+                  <input type="checkbox" id="log-autoscroll" checked>
+                  <span>자동 스크롤</span>
+                </label>
+                <button type="button" id="btn-log-pause" class="btn btn-ghost btn-sm">일시정지</button>
+                <button type="button" id="btn-log-clear" class="btn btn-ghost btn-sm">비우기</button>
+                <button type="button" id="btn-log-download" class="btn btn-outline btn-sm">내보내기</button>
+              </div>
+            </div>
+            <div class="log-viewer mono" id="log-viewer" role="log" aria-live="off"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 2: MODELS & LORA ==================== -->
+      <section role="tabpanel" id="panel-models" aria-labelledby="tab-models" hidden="until-found">
+        <div class="panel-inner">
+          <div class="section-toolbar">
+            <div>
+              <h2>로컬 모델 &amp; 스위칭 (헤르메스 에이전트 + ./models)</h2>
+              <p class="muted-xs" id="model-dirs-info">초기 모델은 헤르메스 에이전트 로컬 모델과 프리셋을 자동 불러옵니다.</p>
+            </div>
+            <div class="toolbar-actions">
+              <input type="search" id="model-filter" class="input-sm" placeholder="모델 이름/양자화 필터..." aria-label="모델 필터">
+              <button type="button" id="btn-rescan-models" class="btn btn-outline btn-sm">디스크 재스캔</button>
+              <button type="button" id="btn-unload-vram" class="btn btn-danger-outline btn-sm">현재 모델 언로드 (VRAM 해제)</button>
+            </div>
+          </div>
+
+          <div class="models-grid" id="models-grid"></div>
+
+          <!-- Runtime LoRA Management Panel -->
+          <section class="card lora-section">
+            <div class="card-header">
+              <div>
+                <h2>런타임 LoRA 어댑터 관리 (Zero-Restart Hot-Swap)</h2>
+                <p class="muted-xs">Ora 2.5bpw 등 양자화 베이스 모델을 F16으로 풀지 않고 런타임 <code>--lora</code> + <code>POST /lora-adapters</code>로 즉시 스케일 조절 및 온/오프합니다.</p>
+              </div>
+              <div class="toolbar-actions">
+                <button type="button" id="btn-goto-hf-lora" class="btn btn-outline btn-sm">HF에서 LoRA 검색</button>
+                <button type="button" id="btn-apply-live-lora" class="btn btn-primary btn-sm" disabled>실시간 스케일 적용 (무재시작)</button>
+              </div>
+            </div>
+
+            <div class="lora-layout">
+              <div class="lora-pane">
+                <h3>현재 로드된 런타임 어댑터</h3>
+                <div id="live-loras-list" class="lora-list"></div>
+              </div>
+              <div class="lora-pane">
+                <h3>디스크에 설치된 LoRA 파일 (<code>models/loras/</code>)</h3>
+                <div id="disk-loras-list" class="lora-list"></div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 3: HUGGING FACE HUB ==================== -->
+      <section role="tabpanel" id="panel-hf" aria-labelledby="tab-hf" hidden="until-found">
+        <div class="panel-inner">
+          <!-- Search Bar -->
+          <section class="card hf-search-card">
+            <div class="card-header">
+              <div>
+                <h2>Hugging Face GGUF / LoRA 리포지토리 검색 &amp; 다운로드</h2>
+                <p class="muted-xs">리포지토리 이름(예: <code>oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF</code>) 또는 키워드로 검색하고 바로 로컬 모델/LoRA로 다운로드합니다.</p>
+              </div>
+              <button type="button" id="btn-hf-token" class="btn btn-outline btn-sm">HF Token 설정</button>
+            </div>
+
+            <form id="hf-search-form" class="hf-search-form">
+              <input type="search" id="hf-query" class="input-main" placeholder="예: Qwen3 GGUF, Muse-Glimmer, unsloth, bartowski, owner/repo..." aria-label="Hugging Face 검색어">
+              <select id="hf-filter" class="select-std" aria-label="필터 유형">
+                <option value="gguf">GGUF 모델</option>
+                <option value="lora">LoRA GGUF</option>
+                <option value="all">전체 리포지토리</option>
+              </select>
+              <select id="hf-sort" class="select-std" aria-label="정렬 기준">
+                <option value="downloads">다운로드순</option>
+                <option value="trendingScore">트렌딩순</option>
+                <option value="likes">좋아요순</option>
+                <option value="lastModified">최신순</option>
+              </select>
+              <button type="submit" id="btn-hf-search" class="btn btn-primary">검색</button>
+            </form>
+
+            <div class="hf-quick-chips">
+              <span class="muted-xs">빠른 검색:</span>
+              <button type="button" class="chip-btn hf-preset-q" data-q="AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF">Muse-Glimmer Uncensored + LoRA</button>
+              <button type="button" class="chip-btn hf-preset-q" data-q="oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF">Muse-Glimmer Ora 2.5bpw</button>
+              <button type="button" class="chip-btn hf-preset-q" data-q="unsloth GGUF">Unsloth GGUF</button>
+              <button type="button" class="chip-btn hf-preset-q" data-q="bartowski GGUF">Bartowski GGUF</button>
+              <button type="button" class="chip-btn hf-preset-q" data-q="Qwen3 GGUF">Qwen3 GGUF</button>
+              <button type="button" class="chip-btn hf-preset-q" data-q="Nanbeige4.3 GGUF">Nanbeige4.3</button>
+            </div>
+          </section>
+
+          <!-- Split Pane: Repo Search Results & GGUF Files Inspector -->
+          <div class="hf-split">
+            <section class="card hf-repos-card">
+              <div class="card-header">
+                <h3>검색 결과</h3>
+                <span class="muted-xs mono" id="hf-result-count">검색어를 입력하세요</span>
+              </div>
+              <div id="hf-repos-list" class="hf-repos-list"></div>
+            </section>
+
+            <section class="card hf-files-card">
+              <div class="card-header">
+                <div>
+                  <h3 id="hf-selected-repo">GGUF 파일 목록</h3>
+                  <p class="muted-xs" id="hf-selected-meta">왼쪽에서 리포지토리를 선택하면 양자화별 GGUF 파일과 16GB VRAM 적합도를 표시합니다.</p>
+                </div>
+              </div>
+              <div id="hf-files-list" class="hf-files-list">
+                <div class="empty-block">리포지토리를 선택하세요.</div>
+              </div>
+            </section>
+          </div>
+
+          <!-- Active & Completed Downloads Queue -->
+          <section class="card">
+            <div class="card-header">
+              <h2>다운로드 대기열 &amp; 진행률 (이어받기 지원)</h2>
+              <span class="muted-xs">완료 시 자동으로 <code>models/</code> 또는 <code>models/loras/</code> 레지스트리에 등록됩니다.</span>
+            </div>
+            <div id="hf-downloads-list" class="downloads-list">
+              <div class="empty-inline">진행 중인 다운로드가 없습니다.</div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 4: PLAYGROUND & API ==================== -->
+      <section role="tabpanel" id="panel-playground" aria-labelledby="tab-playground" hidden="until-found">
+        <div class="panel-inner">
+          <div class="playground-grid">
+            <section class="card chat-card">
+              <div class="card-header">
+                <div>
+                  <h2>OpenAI API 실시간 스트리밍 테스트</h2>
+                  <p class="muted-xs"><code>POST /v1/chat/completions</code> 경로로 직접 테스트하며 실시간 프리필·디코딩 속도를 측정합니다.</p>
+                </div>
+                <button type="button" id="btn-chat-clear" class="btn btn-ghost btn-sm">대화 초기화</button>
+              </div>
+
+              <div class="chat-controls">
+                <label>
+                  <span>모델 (자동 스위칭)</span>
+                  <select id="chat-model-select" class="select-std"></select>
+                </label>
+                <label>
+                  <span>Max Tokens</span>
+                  <input type="number" id="chat-max-tokens" class="input-sm mono" value="512" min="16" max="16384">
+                </label>
+                <label>
+                  <span>Temp</span>
+                  <input type="number" id="chat-temp" class="input-sm mono" value="0.7" min="0" max="2" step="0.05">
+                </label>
+                <label class="toggle-inline">
+                  <input type="checkbox" id="chat-stream" checked>
+                  <span>SSE 스트리밍</span>
+                </label>
+              </div>
+
+              <div class="chat-messages" id="chat-messages">
+                <div class="empty-block">메시지를 입력해 로컬 추론 속도와 응답 품질을 확인하세요.</div>
+              </div>
+
+              <form id="chat-form" class="chat-input-bar">
+                <textarea id="chat-input" rows="2" placeholder="프롬프트 입력 (Enter 전송, Shift+Enter 줄바꿈)..."></textarea>
+                <button type="submit" id="btn-chat-send" class="btn btn-primary">전송</button>
+              </form>
+              <div class="chat-stats mono muted-xs" id="chat-last-stats"></div>
+            </section>
+
+            <section class="card api-docs-card">
+              <div class="card-header">
+                <h2>OpenAI 호환 API 연결 가이드</h2>
+              </div>
+              <div class="api-snippet-block">
+                <div class="snippet-head">
+                  <span>Python (<code>openai</code> SDK)</span>
+                  <button type="button" class="btn btn-ghost btn-xs copy-snippet" data-target="snippet-python">복사</button>
+                </div>
+                <pre class="code-box mono" id="snippet-python"></pre>
+              </div>
+              <div class="api-snippet-block">
+                <div class="snippet-head">
+                  <span>cURL (자동 모델 스위칭 + 런타임 LoRA)</span>
+                  <button type="button" class="btn btn-ghost btn-xs copy-snippet" data-target="snippet-curl">복사</button>
+                </div>
+                <pre class="code-box mono" id="snippet-curl"></pre>
+              </div>
+              <div class="api-endpoints-note">
+                <h3>지원 엔드포인트</h3>
+                <ul class="mono muted-xs">
+                  <li><code>GET  /v1/models</code> — 설치된 전체 모델 + 로드 상태</li>
+                  <li><code>POST /v1/chat/completions</code> — 스트리밍/비스트리밍, Tool Calls, Reasoning, <code>model@lora</code> 자동 스위칭</li>
+                  <li><code>POST /v1/completions</code> — 레거시 텍스트 완성</li>
+                  <li><code>POST /v1/responses</code> — OpenAI Responses API 프록시</li>
+                  <li><code>POST /v1/embeddings</code> — 임베딩 생성</li>
+                  <li><code>POST /api/loras/live</code> — 무재시작 LoRA 스케일 실시간 변경</li>
+                </ul>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Native Modal Dialog: Model Optimization & LoRA Config (Modern Web Guidance) -->
+  <dialog id="config-dialog" closedby="any" aria-labelledby="config-dialog-title">
+    <div class="dialog-head">
+      <div>
+        <h1 id="config-dialog-title">모델 최적화 설정</h1>
+        <p class="muted-xs mono" id="cfg-model-subtitle"></p>
+      </div>
+      <button type="button" class="btn btn-ghost btn-icon" id="btn-cfg-close" aria-label="닫기">✕</button>
+    </div>
+
+    <div class="preset-bar" role="group" aria-label="원클릭 최적화 프리셋">
+      <span class="muted-xs">최적화 프리셋:</span>
+      <button type="button" class="chip-btn cfg-preset" data-preset="balanced">Hermes 기본값</button>
+      <button type="button" class="chip-btn cfg-preset" data-preset="speed">최고 속도 (1슬롯 + N-gram Spec)</button>
+      <button type="button" class="chip-btn cfg-preset" data-preset="context">최대 컨텍스트 (Q4 KV)</button>
+      <button type="button" class="chip-btn cfg-preset" data-preset="throughput">멀티 슬롯 처리량</button>
+    </div>
+
+    <form id="cfg-form" class="dialog-body">
+      <div class="cfg-grid">
+        <label>
+          <span>컨텍스트 크기 (<code>-c</code>)</span>
+          <input type="number" name="ctx_size" min="512" max="1048576" step="512" class="mono" autofocus>
+        </label>
+        <label>
+          <span>GPU 레이어 (<code>-ngl</code>)</span>
+          <input type="text" name="ngl" class="mono" placeholder="auto 또는 999">
+        </label>
+        <label>
+          <span>Auto VRAM Fit (<code>-fit</code>)</span>
+          <select name="fit">
+            <option value="on">on (OOM 방지 권장)</option>
+            <option value="off">off (수동 지정)</option>
+          </select>
+        </label>
+        <label>
+          <span>VRAM 여유 마진 MiB (<code>-fitt</code>)</span>
+          <input type="number" name="fit_target_mb" min="0" max="8192" step="64" class="mono">
+        </label>
+        <label>
+          <span>Flash Attention (<code>-fa</code>)</span>
+          <select name="flash_attn">
+            <option value="on">on (필수 권장)</option>
+            <option value="auto">auto</option>
+            <option value="off">off</option>
+          </select>
+        </label>
+        <label>
+          <span>KV Cache K 타입 (<code>-ctk</code>)</span>
+          <select name="cache_type_k" class="mono">
+            <option value="q8_0">q8_0 (권장 · 50% 절감)</option>
+            <option value="q4_0">q4_0 (최대 컨텍스트)</option>
+            <option value="iq4_nl">iq4_nl</option>
+            <option value="f8_e4m3">f8_e4m3</option>
+            <option value="f16">f16 (무손실)</option>
+            <option value="bf16">bf16</option>
+          </select>
+        </label>
+        <label>
+          <span>KV Cache V 타입 (<code>-ctv</code>)</span>
+          <select name="cache_type_v" class="mono">
+            <option value="q8_0">q8_0 (권장 · 50% 절감)</option>
+            <option value="q4_0">q4_0 (최대 컨텍스트)</option>
+            <option value="iq4_nl">iq4_nl</option>
+            <option value="f8_e4m3">f8_e4m3</option>
+            <option value="f16">f16 (무손실)</option>
+            <option value="bf16">bf16</option>
+          </select>
+        </label>
+        <label>
+          <span>병렬 슬롯 수 (<code>-np</code>)</span>
+          <input type="number" name="parallel_slots" min="1" max="16" step="1" class="mono">
+        </label>
+        <label>
+          <span>Batch 크기 (<code>-b</code>)</span>
+          <input type="number" name="batch_size" min="128" max="16384" step="128" class="mono">
+        </label>
+        <label>
+          <span>UBatch 크기 (<code>-ub</code>)</span>
+          <input type="number" name="ubatch_size" min="128" max="8192" step="128" class="mono">
+        </label>
+        <label>
+          <span>RAM 프롬프트 캐시 MiB (<code>-cram</code>, -1=무제한)</span>
+          <input type="number" name="cache_ram_mb" min="-1" max="65536" step="1" class="mono">
+        </label>
+        <label>
+          <span>CPU 스레드 (<code>-t</code>, 9800X3D=8)</span>
+          <input type="number" name="threads" min="1" max="64" class="mono">
+        </label>
+        <label>
+          <span>Speculative Decoding (<code>--spec-type</code>)</span>
+          <select name="spec_type" class="mono">
+            <option value="none">none (비활성)</option>
+            <option value="ngram-cache">ngram-cache (Zero-VRAM 가속)</option>
+            <option value="ngram-mod">ngram-mod (Zero-VRAM)</option>
+            <option value="draft-dflash">draft-dflash (드래프터 필요)</option>
+            <option value="draft-dflash2">draft-dflash2</option>
+            <option value="draft-simple">draft-simple</option>
+            <option value="draft-eagle3">draft-eagle3</option>
+          </select>
+        </label>
+        <label>
+          <span>드래프터 모델 경로 (<code>-md</code>)</span>
+          <input type="text" name="drafter_path" class="mono" placeholder="선택 사항 (.gguf 경로)">
+        </label>
+        <label>
+          <span>Reasoning Effort</span>
+          <select name="reasoning_effort">
+            <option value="">모델 기본값</option>
+            <option value="none">none</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+          </select>
+        </label>
+        <label>
+          <span>기본 Temp / Top-P / Top-K</span>
+          <div class="triple-input">
+            <input type="number" name="temp" step="0.05" min="0" max="3" class="mono" title="temp">
+            <input type="number" name="top_p" step="0.01" min="0" max="1" class="mono" title="top_p">
+            <input type="number" name="top_k" step="1" min="0" max="1000" class="mono" title="top_k">
+          </div>
+        </label>
+      </div>
+
+      <div class="cfg-checks">
+        <label class="toggle-inline"><input type="checkbox" name="kv_unified"><span>Unified KV (<code>-kvu</code>)</span></label>
+        <label class="toggle-inline"><input type="checkbox" name="cont_batching"><span>Continuous Batching (<code>-cb</code>)</span></label>
+        <label class="toggle-inline"><input type="checkbox" name="cache_prompt"><span>Prompt Caching</span></label>
+        <label class="toggle-inline"><input type="checkbox" name="repack"><span>Weight Repack (AVX-512)</span></label>
+        <label class="toggle-inline"><input type="checkbox" name="op_offload"><span>Op Offload</span></label>
+        <label class="toggle-inline"><input type="checkbox" name="mlock"><span>mlock (RAM 고정)</span></label>
+        <label class="toggle-inline"><input type="checkbox" name="cpu_moe"><span>CPU MoE Offload</span></label>
+      </div>
+
+      <div class="cfg-loras-box">
+        <div class="cfg-loras-head">
+          <span>연결된 런타임 LoRA 어댑터</span>
+          <span class="muted-xs">체크된 어댑터는 <code>--lora</code>로 로드되며 실시간 스케일 조절 가능</span>
+        </div>
+        <div id="cfg-loras-list" class="cfg-loras-list"></div>
+      </div>
+
+      <div class="cli-preview-box">
+        <span class="muted-xs">실행 커맨드 미리보기</span>
+        <pre id="cfg-cli-preview" class="code-box mono"></pre>
+      </div>
+    </form>
+
+    <div class="dialog-foot">
+      <button type="button" id="btn-cfg-reset" class="btn btn-ghost">기본값 복원</button>
+      <div class="dialog-foot-right">
+        <button type="button" id="btn-cfg-save" class="btn btn-outline">저장</button>
+        <button type="button" id="btn-cfg-save-reload" class="btn btn-primary">저장 &amp; 즉시 로드</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: llama.cpp Auto-Updater -->
+  <dialog id="updater-dialog" closedby="any" aria-labelledby="updater-dialog-title">
+    <div class="dialog-head">
+      <div>
+        <h1 id="updater-dialog-title">llama.cpp 자동 업데이트</h1>
+        <p class="muted-xs mono" id="upd-repo-sub">ggml-org/llama.cpp · 시작 시 자동 업데이트 체크 활성</p>
+      </div>
+      <button type="button" class="btn btn-ghost btn-icon" id="btn-upd-close" aria-label="닫기">✕</button>
+    </div>
+    <div class="dialog-body">
+      <dl class="meta-kv mono">
+        <div><dt>상태</dt><dd id="upd-status-text">-</dd></div>
+        <div><dt>로컬 빌드</dt><dd id="upd-local-build">-</dd></div>
+        <div><dt>최신 릴리스</dt><dd id="upd-latest-build">-</dd></div>
+        <div><dt>현재 바이너리</dt><dd id="upd-binary-path">-</dd></div>
+        <div><dt>매칭 패키지</dt><dd id="upd-asset-info">-</dd></div>
+        <div><dt>마지막 확인</dt><dd id="upd-checked-at">-</dd></div>
+      </dl>
+
+      <div id="upd-progress-wrap" class="kpi-progress-wrap" hidden>
+        <div class="dl-row-top mono muted-xs">
+          <span id="upd-stage-label">준비 중…</span>
+          <span id="upd-speed-label">0%</span>
+        </div>
+        <progress id="upd-progress" max="100" value="0"></progress>
+      </div>
+
+      <div id="upd-error-box" class="muted-xs accent-rose mono" hidden></div>
+
+      <div class="cli-preview-box">
+        <span class="muted-xs">릴리스 정보 <a id="upd-release-link" href="https://github.com/ggml-org/llama.cpp/releases" target="_blank" rel="noopener noreferrer" class="accent-sky">GitHub에서 보기 ↗</a></span>
+        <pre id="upd-notes" class="code-box mono" style="max-height:160px;overflow-y:auto;">확인 중…</pre>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" id="btn-upd-recheck" class="btn btn-outline">지금 다시 확인</button>
+      <div class="dialog-foot-right">
+        <button type="button" id="btn-upd-install" class="btn btn-primary" disabled>최신 버전 설치 (./bin/llama-cpp)</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: HF Token -->
+  <dialog id="hf-token-dialog" closedby="any" aria-labelledby="hf-token-title">
+    <div class="dialog-head">
+      <h1 id="hf-token-title">Hugging Face Access Token</h1>
+      <button type="button" class="btn btn-ghost btn-icon" id="btn-hf-token-close" aria-label="닫기">✕</button>
+    </div>
+    <form id="hf-token-form" class="dialog-body">
+      <p class="muted-xs">Gated 리포지토리 다운로드 시에만 필요합니다. 비워두면 <code>~/.cache/huggingface/token</code>을 자동 사용합니다.</p>
+      <label class="stack-label">
+        <span>HF Token (<code>hf_...</code>)</span>
+        <input type="password" id="hf-token-input" class="mono" placeholder="hf_xxxxxxxxxxxxxxxx" autofocus>
+      </label>
+      <div class="dialog-foot">
+        <button type="button" id="btn-hf-token-cancel" class="btn btn-ghost">취소</button>
+        <button type="submit" class="btn btn-primary">적용</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Toast Container -->
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

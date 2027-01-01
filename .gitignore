@@ -1,0 +1,38 @@
+# Model weights & binaries
+*.gguf
+*.gguf.part
+*.part
+*.bin
+*.safetensors
+*.pt
+*.pth
+bin/*
+!bin/.gitkeep
+models/*
+!models/.gitkeep
+!models/loras/
+models/loras/*
+!models/loras/.gitkeep
+
+# Runtime & local config/secrets
+.env
+.env.*
+!.env.example
+logs/*
+!logs/.gitkeep
+gateway/data/*
+!gateway/data/.gitkeep
+
+# Python / Node
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+dist/
+.turbo/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
